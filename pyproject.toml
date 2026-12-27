@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "toolproof"
+name = "toolproof-ai"
 version = "0.1.0"
 description = "Deterministic testing, mock sandboxing, and adversarial fuzzing for AI agents."
 readme = "README.md"
