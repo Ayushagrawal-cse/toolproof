@@ -14,7 +14,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
 [![CI](https://github.com/Ayushagrawal-cse/toolproof/actions/workflows/ci.yml/badge.svg)](https://github.com/Ayushagrawal-cse/toolproof/actions/workflows/ci.yml)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-black.svg)](pyproject.toml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%20|%203.11%20|%203.12%20|%203.13-black.svg)](pyproject.toml)
 [![Ruff](https://img.shields.io/badge/linter-ruff-black.svg)](https://github.com/astral-sh/ruff)
 
 </div>
