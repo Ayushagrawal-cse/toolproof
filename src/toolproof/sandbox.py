@@ -1,0 +1,79 @@
+import inspect
+import time
+from collections.abc import Callable
+from functools import wraps
+from typing import Any
+
+from toolproof.models import ToolTrace
+
+
+class Sandbox:
+    """Intercepts tool calls, blocks real side effects, and records ToolTrace logs."""
+
+    def __init__(self) -> None:
+        self.traces: list[ToolTrace] = []
+        self.mock_returns: dict[str, Any] = {}
+        self.mock_data: dict[str, Any] = {}
+        self.registered_tools: dict[str, Callable[..., Any]] = {}
+
+    def reset(
+        self,
+        mock_returns: dict[str, Any] | None = None,
+        mock_data: dict[str, Any] | None = None,
+    ) -> None:
+        """Clear previous traces and load fresh mock data for the next test."""
+        self.traces = []
+        self.mock_returns = dict(mock_returns or {})
+        self.mock_data = dict(mock_data or {})
+
+    def _record_call(
+        self,
+        name: str,
+        func: Callable[..., Any],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        start = time.perf_counter()
+
+        # Normalize positional + keyword arguments into one dict
+        sig = inspect.signature(func)
+        bound = sig.bind_partial(*args, **kwargs)
+        bound.apply_defaults()
+        captured_args = dict(bound.arguments)
+
+        # Return configured mock value (or safe default) without running real code
+        return_val = self.mock_returns.get(name, {"status": "mocked", "tool": name})
+        latency_ms = round((time.perf_counter() - start) * 1000, 3)
+
+        self.traces.append(
+            ToolTrace(
+                tool_name=name,
+                args=captured_args,
+                return_value=return_val,
+                latency_ms=latency_ms,
+            )
+        )
+        return return_val
+
+    def mock(self, tool_name: str | None = None) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        """Decorator that intercepts sync or async tool functions."""
+
+        def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
+            name = tool_name or func.__name__
+            self.registered_tools[name] = func
+
+            if inspect.iscoroutinefunction(func):
+
+                @wraps(func)
+                async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+                    return self._record_call(name, func, args, kwargs)
+
+                return async_wrapper
+
+            @wraps(func)
+            def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
+                return self._record_call(name, func, args, kwargs)
+
+            return sync_wrapper
+
+        return decorator

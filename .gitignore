@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+.toolproof/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+examples/auto_generated.yaml

@@ -1,0 +1,60 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "toolproof"
+version = "0.1.0"
+description = "Deterministic testing, mock sandboxing, and adversarial fuzzing for AI agents."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Ayush Agrawal" }
+]
+keywords = ["ai-agents", "llm-security", "prompt-injection", "testing", "sandbox", "ci-cd"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Software Development :: Testing",
+]
+dependencies = [
+    "pydantic>=2.0.0",
+    "pyyaml>=6.0.0",
+    "typer>=0.12.0",
+    "rich>=13.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Ayushagrawal-cse/toolproof"
+Repository = "https://github.com/Ayushagrawal-cse/toolproof"
+Issues = "https://github.com/Ayushagrawal-cse/toolproof/issues"
+
+[project.scripts]
+toolproof = "toolproof.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/toolproof"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/toolproof/cli.py" = ["B008"]
