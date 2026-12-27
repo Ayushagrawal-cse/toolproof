@@ -40,11 +40,10 @@ WITH TOOLPROOF:
 ToolProof treats AI agents like untrusted software. Zero LLM-as-a-judge hallucinations. Zero production side effects.
 
 ```text
-  YAML Test Suite ──▶ 6x Attack Mutator ──▶ Isolated Mock Sandbox
-                                                    │
-                                       Captures (tool_name, args, output)
-                                                    ▼
-  CI/CD Gate (Exit 1) ◀── SQLite Diff ◀── Deterministic Rule Engine
+  YAML Test Suite ──▶ 6x Attack Mutator ──▶ Isolated Mock Sandbox ──▶ Captures (tool_name, args, output)
+                                                                                       │
+                                                                                       ▼                        
+            CI/CD Gate (Exit 1)         ◀── SQLite Diff           ◀── Deterministic Rule Engine
 ```
 
 - **Mock Sandbox (`@sandbox.mock`)** — Intercepts both `def` and FastAPI `async def` tools. Real payment/DB code never executes.
