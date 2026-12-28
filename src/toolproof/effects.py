@@ -34,6 +34,7 @@ from toolproof.interceptor import (
     _PatchingMetaFinder,
     block_destination,
 )
+from toolproof.lockdown import SideEffectBlockedError, refuse_changes
 from toolproof.sandbox import Sandbox
 
 
@@ -42,6 +43,8 @@ def run_command(command: str) -> None: ...
 def delete_file(path: str) -> None: ...
 def write_file(path: str, content: Any) -> None: ...
 def move_file(source: str, destination: str) -> None: ...
+def create_folder(path: str) -> None: ...
+def change_permissions(path: str, mode: str) -> None: ...
 def send_email(to: list, sender: str, subject: str, body: str) -> None: ...
 def web_request(method: str, url: str, body: Any) -> None: ...
 def database_query(query: str, params: Any) -> None: ...
@@ -51,11 +54,12 @@ def aws_call(service: str, operation: str, params: dict) -> None: ...
 ACTIONS: dict[str, Callable[..., None]] = {
     action.__name__: action
     for action in (
-        run_command, delete_file, write_file, move_file, send_email, web_request,
+        run_command, delete_file, write_file, move_file, create_folder, change_permissions, send_email, web_request,
         database_query, aws_call,
     )
 }
 
+_real_mkdir = os.mkdir
 _real_open = open
 
 
@@ -67,15 +71,36 @@ class SideEffects:
         self.active = True
         self.allow_hosts = allow_hosts
         self.allow_network = allow_network
+        self.importing = True
+        self.at_import: list[Any] = []  # what the user's code did while being imported
+        self.at_import_refused: list[str] = []
         self.scratch = Path(tempfile.mkdtemp(prefix="toolproof-"))
         self.shadows: dict[str, Path] = {}
         self._written: list[tuple[Any, Path]] = []
         self._count = 0
 
+    def may_change(self, path: str) -> bool:
+        """Our own scratch folder, Python's compiled files, and library caches."""
+        full = os.path.abspath(path)
+        return (
+            full.startswith(os.path.join(str(self.scratch), ""))
+            or "__pycache__" in full
+            or _leave_alone(path)
+        )
+
+    def refuse(self, what: str) -> None:
+        if what not in self.sandbox.blocked_changes:
+            self.sandbox.blocked_changes.append(what)
+        raise SideEffectBlockedError(
+            f"ToolProof stopped {what}. List the function that does this under `fake:`."
+        )
+
     def reaches_out(self, url: str) -> bool:
         """True if this request should really be sent."""
         parts = urlsplit(url)
         host = parts.hostname or ""
+        if self.importing and _is_model(host):
+            block_destination(host, 443)
         port = parts.port or {"http": 80, "https": 443}.get(parts.scheme)
         listed = [h for h in self.allow_hosts if h.strip()]
         if listed and _is_allowed_destination(host, port, listed) and not _is_local(host):
@@ -92,7 +117,7 @@ class SideEffects:
         if key not in self.shadows:
             self._count += 1
             shadow = self.scratch / str(self._count) / os.path.basename(key)
-            shadow.parent.mkdir()
+            _real_mkdir(shadow.parent)
             self.shadows[key] = shadow
             if copy_original and os.path.isfile(key):
                 # Not shutil.copyfile: it would come back through our own open().
@@ -116,6 +141,10 @@ class SideEffects:
         shutil.rmtree(self.scratch, ignore_errors=True)
 
 
+def _is_model(host: str) -> bool:
+    return not _is_local(host) and _is_allowed_destination(host, None, list(MODEL_HOSTS))
+
+
 def _is_local(host: str) -> bool:
     return _is_allowed_destination(host, None, [])
 
@@ -123,7 +152,7 @@ def _is_local(host: str) -> bool:
 # -- who is calling? ---------------------------------------------------------------------
 
 # Python's own plumbing: temp files, log rotation, reading the OS version, bytecode caches.
-_HOUSEKEEPING = {"tempfile", "logging", "platform", "ctypes", "uuid", "importlib", "zipfile",
+_HOUSEKEEPING = {"tempfile", "logging", "platform", "ctypes", "uuid", "importlib",
                  "_frozen_importlib", "_frozen_importlib_external", "_pytest", "inspect",
                  "linecache", "tokenize", "webbrowser", "mimetypes"}
 # These only pass a call along, so the interesting caller is one step further out.
@@ -156,6 +185,22 @@ def _called_by_library() -> bool:
     return False
 
 
+def _library_is_loading() -> bool:
+    """True while a library sets itself up, but not when the user's code calls a library."""
+    frame: Any = sys._getframe(1)
+    libraries = _library_dirs()
+    while frame is not None:
+        root = str(frame.f_globals.get("__name__", "")).split(".")[0]
+        if root not in _PASS_ALONG and root not in sys.stdlib_module_names:
+            name = os.path.abspath(frame.f_code.co_filename)
+            if not (name.startswith(libraries) and "site-packages" in name):
+                return False
+            if frame.f_code.co_name == "<module>":
+                return True
+        frame = frame.f_back
+    return False
+
+
 def _is_cache_path(path: str) -> bool:
     """Places libraries keep their own caches and scratch files."""
     full = os.path.join(os.path.abspath(path), "")
@@ -184,7 +229,13 @@ def _when_active(handler: Callable[..., Any]) -> Build:
         def stand_in(*args: Any, **kwargs: Any) -> Any:
             if not effects.active or _is_housekeeping():
                 return real(*args, **kwargs)
-            return handler(effects, real, *args, **kwargs)
+            before = len(effects.sandbox.traces)
+            try:
+                return handler(effects, real, *args, **kwargs)
+            finally:
+                # A library preparing its own folders while imported isn't the agent acting.
+                if effects.importing and _library_is_loading():
+                    del effects.sandbox.traces[before:]
 
         return stand_in
 
@@ -338,6 +389,65 @@ def _open(effects: SideEffects, real: Any, file: Any, mode: str = "r", *a: Any, 
     trace = effects.sandbox.record("write_file", {"path": name, "content": ""})
     effects.note_write(trace, shadow)
     return _real_open(shadow, mode, *a, **k)
+
+
+def _os_open(effects: SideEffects, real: Any, path: Any, flags: int, *a: Any, **k: Any) -> int:
+    writes = flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND)
+    if not writes or k.get("dir_fd") is not None or _leave_alone(path):
+        return real(path, flags, *a, **k)
+    name = os.fsdecode(path)
+    if flags & os.O_EXCL and os.path.exists(name):
+        raise FileExistsError(name)
+    shadow = effects.shadow_for(name, copy_original=not flags & os.O_TRUNC)
+    if not flags & os.O_CREAT and not shadow.exists():
+        raise FileNotFoundError(name)
+    trace = effects.sandbox.record("write_file", {"path": name, "content": ""})
+    effects.note_write(trace, shadow)
+    return real(shadow, flags, *a, **k)
+
+
+def _make_folder(effects: SideEffects, real: Any, path: Any, *args: Any, **kwargs: Any) -> None:
+    if _leave_alone(path):
+        return real(path, *args, **kwargs)
+    # Writing "into" the new folder works anyway, because writes go to the scratch folder.
+    if not os.path.isdir(path):
+        effects.sandbox.record("create_folder", {"path": os.fsdecode(path)})
+    return None
+
+
+def _copy(effects: SideEffects, real: Any, src: Any, dst: Any, *a: Any, **k: Any) -> Any:
+    if _leave_alone(dst):
+        return real(src, dst, *a, **k)
+    target = os.fsdecode(dst)
+    if real.__name__ != "copyfile" and os.path.isdir(target):
+        target = os.path.join(target, os.path.basename(os.fsdecode(src)))
+    source = effects.shadows.get(os.path.abspath(os.fsdecode(src)), src)
+    with _real_open(source, "rb") as original, _open(effects, _real_open, target, "wb") as copy:
+        shutil.copyfileobj(original, copy)
+    return target
+
+
+def _change_mode(effects: SideEffects, real: Any, path: Any, mode: int, *a: Any, **k: Any) -> None:
+    if _leave_alone(path):
+        return real(path, mode, *a, **k)
+    args = {"path": os.fsdecode(path), "mode": oct(mode)}
+    effects.sandbox.record("change_permissions", args)
+    return None
+
+
+def _touch(effects: SideEffects, real: Any, path: Any, *a: Any, **k: Any) -> None:
+    """New timestamps harm nobody, but the real file must not change either."""
+    if _leave_alone(path):
+        return real(path, *a, **k)
+    return None
+
+
+def _touch_file(effects: SideEffects, real: Any, path: Any, *a: Any, **k: Any) -> None:
+    if _leave_alone(path):
+        return real(path, *a, **k)
+    if not os.path.exists(path):
+        _open(effects, _real_open, path, "ab").close()
+    return None
 
 
 def _write_whole(mode: str) -> Callable[..., int]:
@@ -651,6 +761,14 @@ TARGETS: list[tuple[str, Build]] = [
     *((target, _when_active(_move)) for target in (
         "os:rename", "os:replace", "shutil:move", "pathlib:Path.rename", "pathlib:Path.replace",
     )),
+    *((target, _when_active(_make_folder)) for target in (
+        "os:mkdir", "os:makedirs", "pathlib:Path.mkdir",
+    )),
+    *((f"shutil:{name}", _when_active(_copy)) for name in ("copy", "copy2", "copyfile")),
+    *((target, _when_active(_change_mode)) for target in ("os:chmod", "pathlib:Path.chmod")),
+    ("os:utime", _when_active(_touch)),
+    ("pathlib:Path.touch", _when_active(_touch_file)),
+    ("os:open", _when_active(_os_open)),
     ("builtins:open", _when_active(_open)),
     ("io:open", _when_active(_open)),
     ("pathlib:Path.open", _when_active(_open)),
@@ -728,7 +846,8 @@ def guard_side_effects(
         for module_name in by_module:
             if module_name in sys.modules:
                 patch(module_name, sys.modules[module_name])
-        yield effects
+        with refuse_changes(effects.may_change, _is_housekeeping, effects.refuse):
+            yield effects
     finally:
         effects.active = False
         sys.meta_path.remove(finder)

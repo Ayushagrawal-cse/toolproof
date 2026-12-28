@@ -16,7 +16,9 @@ from toolproof.evaluate import (
     Evaluation,
     check_agent,
     connect,
+    escaped_result,
     guarded,
+    import_hosts,
     import_time_result,
 )
 from toolproof.interceptor import (
@@ -24,10 +26,12 @@ from toolproof.interceptor import (
     applied_patches,
     build_patch_specs,
 )
+from toolproof.lockdown import changed_files, snapshot
 from toolproof.models import TestCase, TestResult, TestSuite
 from toolproof.mutator import mutate_attack
 from toolproof.report import check_report_path, write_report
 from toolproof.runner import (
+    DEFAULT_TIMEOUT,
     load_agent,
     load_suite_config,
     run_suite,
@@ -147,6 +151,7 @@ def _execute_suite(
     *,
     allow_network: bool,
     allow_no_sandbox: bool,
+    timeout: float = DEFAULT_TIMEOUT,
 ) -> list[TestResult]:
     patch_specs = build_patch_specs(suite.fake, suite.watch)
     import_blocked: list[str] = []
@@ -155,10 +160,13 @@ def _execute_suite(
         "allow_hosts": suite.allow_hosts,
     }
 
+    at_import = {**settings, "allow_hosts": import_hosts(suite.allow_hosts)}
+    settings["timeout"] = timeout
+    before = snapshot(Path.cwd())
     with guarded(suite.allow_hosts, allow_network, import_blocked) as effects:
         if patch_specs or allow_no_sandbox:
             with applied_patches(
-                agent_ref, patch_specs, import_blocked_events=import_blocked, **settings
+                agent_ref, patch_specs, import_blocked_events=import_blocked, **at_import
             ) as (func, sandbox, reset, known):
                 connect(effects, sandbox)
                 extra = known | set(sandbox.external_tools)
@@ -167,14 +175,15 @@ def _execute_suite(
                 )
         else:
             func, sandbox, reset = load_agent(
-                agent_ref, blocked_events=import_blocked, **settings
+                agent_ref, blocked_events=import_blocked, **at_import
             )
             connect(effects, sandbox)
             extra = set(sandbox.external_tools)
             results = run_suite(
                 func, sandbox, tests, reset_agent=reset, extra_tools=extra, **settings
             )
-    return [*results, *import_time_result(import_blocked)]
+    escaped = escaped_result(changed_files(before, snapshot(Path.cwd())))
+    return [*results, *import_time_result(import_blocked, effects), *escaped]
 
 
 def _report_and_save(
@@ -224,7 +233,7 @@ def _report_and_save(
                 continue
             if res.severity == "critical":
                 critical_failures += 1
-            if res.blocked_network or SEVERITY_ORDER[res.severity] >= threshold:
+            if res.blocked_network or res.blocked_changes or SEVERITY_ORDER[res.severity] >= threshold:
                 should_fail = True
 
     if evaluation is not None:
@@ -278,6 +287,15 @@ def _print_trifecta(tool_names: list[str]) -> None:
             f"read private data ({priv}), read untrusted input ({untr}), and "
             f"send data outside ({send})."
         )
+
+
+def _no_tool_gap(results: list[TestResult], allowed: bool) -> list[str]:
+    if allowed or any(result.traces for result in results):
+        return []
+    return [
+        ("No tool was called in any test, so nothing the agent does was tested. If this agent "
+        "only answers, set `allow_no_tools: true`.")
+    ]
 
 
 def _print_start(evaluation: Evaluation) -> None:
@@ -346,6 +364,12 @@ def check(
         None, "--report", help="Save a full report. The name ends in .md, .json or .sarif."
     ),
     strict: bool = typer.Option(False, "--strict", help="Treat warnings as failures."),
+    allow_no_tools: bool = typer.Option(
+        False, "--allow-no-tools", help="For agents that only answer and never use a tool."
+    ),
+    timeout: float = typer.Option(
+        DEFAULT_TIMEOUT, "--timeout", help="Seconds that one run of the agent may take. 0: no limit."
+    ),
     allow_llm: bool = typer.Option(
         False, "--allow-llm", help="Let the agent reach well-known AI model APIs, nothing else."
     ),
@@ -419,7 +443,9 @@ def check(
                 tests,
                 allow_network=allow_network,
                 allow_no_sandbox=True,
+                timeout=timeout,
             )
+            gaps += _no_tool_gap(results, loaded_suite.allow_no_tools or allow_no_tools)
         else:
             evaluation = check_agent(
                 agent_ref,
@@ -428,6 +454,8 @@ def check(
                 allow_network=allow_network,
                 runs=runs,
                 strict=strict,
+                allow_no_tools=allow_no_tools,
+                timeout=timeout,
                 on_start=_print_start,
             )
             results += evaluation.results
@@ -535,7 +563,10 @@ def run(
         console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(code=2) from None
 
-    _report_and_save(agent_ref, results, str(suite_path.resolve()), threshold, show_diff=False)
+    gaps = _no_tool_gap(results, suite.allow_no_tools)
+    _report_and_save(
+        agent_ref, results, str(suite_path.resolve()), threshold, show_diff=False, gaps=gaps
+    )
 
 
 @app.command()
