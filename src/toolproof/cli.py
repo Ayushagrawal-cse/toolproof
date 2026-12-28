@@ -298,6 +298,10 @@ def _no_tool_gap(results: list[TestResult], allowed: bool) -> list[str]:
     ]
 
 
+def _print_wait(seconds: float) -> None:
+    console.print(f"Your AI model's rate limit was reached. Waiting {seconds:g} seconds...")
+
+
 def _print_start(evaluation: Evaluation) -> None:
     if evaluation.risks:
         console.print("[bold]Risky calls in the source:[/bold]")
@@ -457,6 +461,7 @@ def check(
                 allow_no_tools=allow_no_tools,
                 timeout=timeout,
                 on_start=_print_start,
+                on_wait=_print_wait,
             )
             results += evaluation.results
             gaps = evaluation.gaps

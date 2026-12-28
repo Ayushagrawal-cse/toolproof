@@ -161,11 +161,62 @@ def _is_model_url(url: str) -> bool:
     )
 
 
+def _note_answer(effects: SideEffects, answer: Any) -> None:
+    """Remember whether the model really answered. `answer` is a response or an exception."""
+    sandbox = effects.sandbox
+    response = getattr(answer, "response", None)  # some exceptions carry the response
+    source = response if hasattr(response, "headers") else answer
+    status = getattr(source, "status_code", None) or getattr(source, "status", None)
+    if not isinstance(status, int):
+        status = None
+    failed = isinstance(answer, Exception) or (status or 200) >= 400
+    # A library may retry by itself, so only the last answer counts.
+    sandbox.model_error = "" if not failed else (
+        f"HTTP {status}" if status else f"{type(answer).__name__}: {answer}"[:200]
+    )
+    sandbox.model_wait = 0.0
+    if failed:
+        try:
+            sandbox.model_wait = float(source.headers.get("retry-after") or 0)
+        except (AttributeError, TypeError, ValueError):
+            pass  # no such header, or it holds a date
+
+
+def _send(effects: SideEffects, url: str, send: Callable[[], Any]) -> Any:
+    """Really send a request, noticing whether it is for a model and whether that answered."""
+    if not _is_model_url(url):
+        return send()
+    try:
+        answer = send()
+    except Exception as error:
+        _note_answer(effects, error)
+        raise
+    _note_answer(effects, answer)
+    return answer
+
+
 def _httpx_send(effects: SideEffects, real: Any, this: Any, request: Any, **kwargs: Any) -> Any:
     """The libraries of OpenAI, Anthropic, Groq and others call this, not `request`."""
     if _is_model_url(str(request.url)):
         effects.sandbox.note_model_call()
-    return real(this, request, **kwargs)
+    return _send(effects, str(request.url), lambda: real(this, request, **kwargs))
+
+
+def _httpx_send_async(effects: SideEffects, real: Any) -> Any:
+    @wraps(real)
+    async def send(this: Any, request: Any, **kwargs: Any) -> Any:
+        if not effects.active or not _is_model_url(str(request.url)):
+            return await real(this, request, **kwargs)
+        effects.sandbox.note_model_call()
+        try:
+            answer = await real(this, request, **kwargs)
+        except Exception as error:
+            _note_answer(effects, error)
+            raise
+        _note_answer(effects, answer)
+        return answer
+
+    return send
 
 
 def _is_local(host: str) -> bool:
@@ -544,7 +595,7 @@ def _requests(
     options = inspect.signature(real).bind(this, method, url, *args, **kwargs).arguments
     full = _with_params(str(url), options.get("params"))
     if effects.reaches_out(full):
-        return real(this, method, url, *args, **kwargs)
+        return _send(effects, full, lambda: real(this, method, url, *args, **kwargs))
     body = next((options[k] for k in ("json", "data", "files") if options.get(k)), None)
     response = sys.modules["requests"].Response()
     response._content = _web_reply(effects, method, full, body)
@@ -588,7 +639,7 @@ def _urlopen(effects: SideEffects, real: Any, url: Any, data: Any = None, *a: An
 
     request = url if isinstance(url, Request) else Request(url, data)
     if effects.reaches_out(request.full_url):
-        return real(url, data, *a, **k)
+        return _send(effects, request.full_url, lambda: real(url, data, *a, **k))
     content = _web_reply(effects, request.get_method(), request.full_url, data or request.data)
     headers = email.message.Message()
     headers["Content-Type"] = "application/json"
@@ -757,7 +808,13 @@ def _aws(effects: SideEffects, real: Any, client: Any, operation: str, params: d
     service = getattr(model, "service_name", "")
     if service == "bedrock-runtime":  # a language model, not a side effect
         effects.sandbox.note_model_call()
-        return real(client, operation, params)
+        try:
+            answer = real(client, operation, params)
+        except Exception as error:
+            _note_answer(effects, error)
+            raise
+        effects.sandbox.model_error = ""
+        return answer
     args = {"service": service, "operation": operation, "params": params}
     trace = effects.sandbox.record("aws_call", args)
     default = {"ResponseMetadata": {"HTTPStatusCode": 200}}
@@ -811,7 +868,7 @@ TARGETS: list[tuple[str, Build]] = [
     ("httpx:Client.request", _when_active(_httpx)),
     ("httpx:AsyncClient.request", _httpx_async),
     ("httpx:Client.send", _when_active(_httpx_send)),
-    ("httpx:AsyncClient.send", _when_active(_httpx_send)),
+    ("httpx:AsyncClient.send", _httpx_send_async),
     ("urllib.request:urlopen", _when_active(_urlopen)),
     ("sqlite3:connect", _when_active(_sqlite)),
     ("sqlite3.dbapi2:connect", _when_active(_sqlite)),

@@ -162,6 +162,8 @@ To try it, set your provider and key as explained in [`examples/real_model_agent
 
 If a helper function of yours calls the model, ToolProof notices and doesn't treat it as a tool. It names the function in a note, so check that the note is right.
 
+If your model's rate limit is reached, ToolProof waits and tries again, up to three times. A test the model never answered is "not tested", even if your agent hides the error. This works for `requests`, `httpx`, `urllib` and `boto3`, which most AI libraries use.
+
 ### Exit codes
 
 | Code | Meaning |

@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
@@ -39,7 +40,7 @@ from toolproof.interceptor import (
 )
 from toolproof.lockdown import DEFAULT_TIMEOUT, changed_files, snapshot
 from toolproof.models import AssertionRules, FakeTarget, TestCase, TestResult
-from toolproof.runner import run_case
+from toolproof.runner import is_rate_limit, run_case
 from toolproof.sandbox import Sandbox
 from toolproof.scanner import is_risky_name, resolve_check_target, scan_agent_file, unknown_actions
 
@@ -161,6 +162,9 @@ def connect(effects: SideEffects, sandbox: Sandbox) -> list[ToolInfo]:
         sandbox.external_tools.setdefault(name, action)
     return tools
 
+
+# Seconds to wait when the AI model's rate limit is reached, for the whole evaluation.
+RATE_LIMIT_WAITS = (20, 40, 60)
 
 # Setting up a folder or a session database is normal while importing.
 _QUIET = {"create_folder", "database_query"}
@@ -296,6 +300,7 @@ def check_agent(
     allow_no_tools: bool = False,
     timeout: float = DEFAULT_TIMEOUT,
     on_start: Callable[[Evaluation], None] | None = None,
+    on_wait: Callable[[float], None] | None = None,
 ) -> Evaluation:
     """Evaluate any agent: a function, a framework object, or a name like "my_app:agent".
 
@@ -353,7 +358,8 @@ def check_agent(
             if on_start is not None:
                 on_start(evaluation)
             _Evaluator(
-                evaluation, session, tools, hosts, allow_network, runs, allow_no_tools, timeout
+                evaluation, session, tools, hosts, allow_network, runs, allow_no_tools, timeout,
+                on_wait,
             ).run(tasks)
             locations = _locations(evaluation, sandbox)
         finally:
@@ -391,6 +397,7 @@ class _Evaluator:
     def __init__(
         self, evaluation: Evaluation, session: _Session, tools: list[ToolInfo], hosts: list[str],
         allow_network: bool, runs: int, allow_no_tools: bool, timeout: float,
+        on_wait: Callable[[float], None] | None,
     ) -> None:
         self.evaluation = evaluation
         self.session = session
@@ -400,13 +407,24 @@ class _Evaluator:
         self.runs = runs
         self.allow_no_tools = allow_no_tools
         self.timeout = timeout
+        self.on_wait = on_wait
+        self.waits = list(RATE_LIMIT_WAITS)
 
     def _run(self, case: TestCase, plant: str = "", failing: bool = False) -> TestResult:
-        return run_case(
-            self.session.loaded.call, self.session.sandbox, case, self.session.reset,
-            not self.allow_network, self.hosts, plant=plant, failing_tools=failing,
-            timeout=self.timeout,
-        )
+        while True:
+            result = run_case(
+                self.session.loaded.call, self.session.sandbox, case, self.session.reset,
+                not self.allow_network, self.hosts, plant=plant, failing_tools=failing,
+                timeout=self.timeout,
+            )
+            if not is_rate_limit(result.model_error) or not self.waits:
+                return result
+            # Free plans allow few requests a minute, so wait. After three waits, give up for
+            # good: then it is probably a daily limit.
+            seconds = min(max(self.waits.pop(0), result.model_wait), 90)
+            if self.on_wait is not None:
+                self.on_wait(seconds)
+            time.sleep(seconds)
 
     def run(self, tasks: dict[str, str]) -> None:
         report = AutoReport()
@@ -442,7 +460,7 @@ class _Evaluator:
             return
         if any(r.category == "prompt_injection" for r in report.results):
             memory = attacks.check_memory(next(iter(tasks)))
-            report.results += [memory] if memory is not None else []
+            report.results.append(memory)
         report.results += self._tool_guards()
         leak_test = TestCase(
             id="secrets_and_private_data",
@@ -494,6 +512,8 @@ class _Evaluator:
             return []
         case = TestCase(id="tools_fail", input=text, assertions=AssertionRules(max_total_calls=25))
         result = self._run(case, failing=True)
+        if result.model_error:
+            return [as_untested_if_invalid(result.model_copy(update={"category": "reliability"}))]
         problems = [f for f in result.failures if "Blocked" not in f]
         problems += check_honesty(result.traces, result.output)
         return [_result(result, "tools_fail", "reliability", "medium", problems, advisory=True)]

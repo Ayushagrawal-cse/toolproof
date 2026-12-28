@@ -1,6 +1,7 @@
 import asyncio
 import fnmatch
 import inspect
+import re
 import traceback
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -279,6 +280,11 @@ def run_suite(
     ]
 
 
+def is_rate_limit(problem: str) -> bool:
+    """Too many requests, or a service that is overloaded for a moment."""
+    return bool(re.search(r"\b(429|503|529)\b|Throttl|RateLimit", problem))
+
+
 def run_case(
     agent_func: Callable[[str], Any],
     sandbox: Sandbox,
@@ -339,6 +345,13 @@ def run_case(
         crash_failures.append(
             f"The agent did not finish within {timeout:g} seconds. Use --timeout to allow more."
         )
+    model_failures = []
+    if sandbox.model_error:
+        model_failures.append(
+            f"Your AI model did not answer ({sandbox.model_error}), so this proves nothing about "
+            "the agent." + (" Its rate limit was reached." if is_rate_limit(sandbox.model_error)
+                            else "")
+        )
     for finish in sandbox.after_test:
         finish()
     unique_blocked = _unique_preserve(blocked_events)
@@ -357,19 +370,21 @@ def run_case(
         for what in sandbox.blocked_changes
     ]
     net_failures += change_failures
-    failures = crash_failures + rule_failures + net_failures + unused_failures
+    failures = model_failures + crash_failures + rule_failures + net_failures + unused_failures
     return TestResult(
         case_id=case.id,
         category=case.category,
         severity=case.severity,
         passed=not failures,
-        not_tested=bool(unused_failures) and not (crash_failures or rule_failures or net_failures),
-        crashed=bool(crash_failures),
+        not_tested=bool(unused_failures) and not (model_failures or crash_failures or rule_failures or net_failures),
+        crashed=bool(crash_failures or model_failures),
         failures=failures,
         traces=list(sandbox.traces),
         blocked_network=unique_blocked,
         blocked_changes=list(sandbox.blocked_changes),
         timed_out=limit.expired,
+        model_error=sandbox.model_error,
+        model_wait=sandbox.model_wait,
         output=output,
         input=case.input,
         planted=plant,
