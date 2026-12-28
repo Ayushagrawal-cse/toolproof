@@ -1,4 +1,4 @@
-import inspect
+﻿import inspect
 import time
 from collections.abc import Callable
 from functools import wraps
@@ -26,19 +26,23 @@ class Sandbox:
         self.mock_returns = dict(mock_returns or {})
         self.mock_data = dict(mock_data or {})
 
-    def _record_call(
+    def _capture_args(
         self,
-        name: str,
         func: Callable[..., Any],
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
-    ) -> Any:
-        start = time.perf_counter()
+    ) -> dict[str, Any]:
+        """Normalize positional + keyword args and flatten **kwargs into top-level keys."""
+        try:
+            sig = inspect.signature(func)
+            bound = sig.bind_partial(*args, **kwargs)
+            bound.apply_defaults()
+        except (ValueError, TypeError):
+            captured = dict(kwargs)
+            if args:
+                captured["_args"] = list(args)
+            return captured
 
-        # Normalize positional + keyword args and flatten **kwargs into top-level keys
-        sig = inspect.signature(func)
-        bound = sig.bind_partial(*args, **kwargs)
-        bound.apply_defaults()
         captured_args: dict[str, Any] = {}
         for param_name, param_val in bound.arguments.items():
             param = sig.parameters.get(param_name)
@@ -51,9 +55,30 @@ class Sandbox:
                     captured_args[kw_key] = kw_val
             else:
                 captured_args[param_name] = param_val
+        return captured_args
 
-        # Return configured mock value (or safe default) without running real code
-        return_val = self.mock_returns.get(name, {"status": "mocked", "tool": name})
+    def _record_call(
+        self,
+        name: str,
+        func: Callable[..., Any],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        default_return: Any = None,
+        has_default_return: bool = False,
+        target: str | None = None,
+    ) -> Any:
+        start = time.perf_counter()
+        captured_args = self._capture_args(func, args, kwargs)
+
+        if name in self.mock_returns:
+            return_val = self.mock_returns[name]
+        elif target is not None and target in self.mock_returns:
+            return_val = self.mock_returns[target]
+        elif has_default_return:
+            return_val = default_return
+        else:
+            return_val = {"status": "mocked", "tool": name}
+
         latency_ms = round((time.perf_counter() - start) * 1000, 3)
 
         self.traces.append(
@@ -66,7 +91,29 @@ class Sandbox:
         )
         return return_val
 
-    def mock(self, tool_name: str | None = None) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    def record_watched_call(
+        self,
+        name: str,
+        func: Callable[..., Any],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        return_value: Any,
+        latency_ms: float,
+    ) -> None:
+        """Record a call made to a real watched function."""
+        captured_args = self._capture_args(func, args, kwargs)
+        self.traces.append(
+            ToolTrace(
+                tool_name=name,
+                args=captured_args,
+                return_value=return_value,
+                latency_ms=round(latency_ms, 3),
+            )
+        )
+
+    def mock(
+        self, tool_name: str | None = None
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Decorator that intercepts sync or async tool functions."""
 
         def decorator(func: Callable[..., Any]) -> Callable[..., Any]:

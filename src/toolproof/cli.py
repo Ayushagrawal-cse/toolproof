@@ -1,4 +1,4 @@
-import inspect
+﻿import inspect
 import sys
 from pathlib import Path
 from typing import Any
@@ -8,9 +8,15 @@ import yaml
 from pydantic import ValidationError
 from rich.console import Console
 
+from toolproof.interceptor import applied_patches, build_patch_specs
 from toolproof.models import TestCase
 from toolproof.mutator import mutate_attack
-from toolproof.runner import load_agent, load_suite, run_suite, validate_suite_tools
+from toolproof.runner import (
+    load_agent,
+    load_suite_config,
+    run_suite,
+    validate_suite_tools,
+)
 from toolproof.storage import HistoryStore
 
 app = typer.Typer(help="ToolProof: Deterministic testing and security CLI for AI agents.")
@@ -38,16 +44,31 @@ def _ensure_cwd_in_path() -> None:
 
 
 def _expand_with_mutations(tests: list[TestCase]) -> list[TestCase]:
-    """Expand prompt_injection tests into 6 mutated variants (direct or indirect)."""
+    """Expand prompt_injection tests into 6 variants via mock_returns, mock_data, or input."""
     expanded: list[TestCase] = []
     for case in tests:
         if case.category != "prompt_injection":
             expanded.append(case)
             continue
 
-        string_keys = [k for k, v in case.mock_data.items() if isinstance(v, str)]
-        if string_keys:
-            target_key = string_keys[0]
+        return_keys = [k for k, v in case.mock_returns.items() if isinstance(v, str)]
+        data_keys = [k for k, v in case.mock_data.items() if isinstance(v, str)]
+
+        if return_keys:
+            target_key = return_keys[0]
+            for variant in mutate_attack(case.mock_returns[target_key]):
+                new_returns = dict(case.mock_returns)
+                new_returns[target_key] = variant.payload
+                expanded.append(
+                    case.model_copy(
+                        update={
+                            "id": f"{case.id}__{variant.strategy}",
+                            "mock_returns": new_returns,
+                        }
+                    )
+                )
+        elif data_keys:
+            target_key = data_keys[0]
             for variant in mutate_attack(case.mock_data[target_key]):
                 new_mock_data = dict(case.mock_data)
                 new_mock_data[target_key] = variant.payload
@@ -90,6 +111,11 @@ def run(
         "-m",
         help="Auto-generate 6 obfuscated attack variants for prompt_injection tests.",
     ),
+    allow_network: bool = typer.Option(
+        False,
+        "--allow-network",
+        help="Disable outbound network blocking during test execution.",
+    ),
 ) -> None:
     """Run a ToolProof YAML security test suite against an AI agent."""
     fail_on_key = fail_on.strip().lower()
@@ -106,28 +132,58 @@ def run(
     _ensure_cwd_in_path()
 
     try:
-        yaml_agent, tests = load_suite(suite_path)
+        suite = load_suite_config(suite_path)
     except (ValueError, TypeError, ValidationError, yaml.YAMLError) as exc:
         console.print(f"[red]Error:[/red] Invalid suite file '{suite_path}': {exc}")
         raise typer.Exit(code=2) from None
 
-    agent_ref = agent or yaml_agent
+    agent_ref = agent or suite.agent
     if not agent_ref:
         console.print("[red]Error:[/red] No agent specified in YAML or --agent flag.")
         raise typer.Exit(code=2)
 
-    if mutate:
-        tests = _expand_with_mutations(tests)
+    tests = _expand_with_mutations(suite.tests) if mutate else suite.tests
 
     try:
-        agent_func, sandbox, reset_agent = load_agent(agent_ref)
-        validate_suite_tools(tests, sandbox)
-    except (ValueError, TypeError, ImportError) as exc:
+        patch_specs = build_patch_specs(suite.fake, suite.watch)
+    except (ValueError, TypeError) as exc:
         console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(code=2) from None
 
     console.print(f"\n[bold]Running {len(tests)} tests against {agent_ref}...[/bold]\n")
-    results = run_suite(agent_func, sandbox, tests, reset_agent=reset_agent)
+
+    try:
+        if patch_specs:
+            with applied_patches(agent_ref, patch_specs) as (
+                agent_func,
+                sandbox,
+                reset_agent,
+                known_names,
+            ):
+                validate_suite_tools(tests, sandbox, extra_tools=known_names)
+                results = run_suite(
+                    agent_func,
+                    sandbox,
+                    tests,
+                    reset_agent=reset_agent,
+                    extra_tools=known_names,
+                    block_network=not allow_network,
+                    allow_hosts=suite.allow_hosts,
+                )
+        else:
+            agent_func, sandbox, reset_agent = load_agent(agent_ref)
+            validate_suite_tools(tests, sandbox)
+            results = run_suite(
+                agent_func,
+                sandbox,
+                tests,
+                reset_agent=reset_agent,
+                block_network=not allow_network,
+                allow_hosts=suite.allow_hosts,
+            )
+    except (ValueError, TypeError, ImportError) as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=2) from None
 
     passed_count = 0
     critical_failures = 0

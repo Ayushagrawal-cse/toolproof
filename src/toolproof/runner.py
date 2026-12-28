@@ -1,4 +1,4 @@
-import asyncio
+﻿import asyncio
 import importlib
 import inspect
 from collections.abc import Callable
@@ -8,19 +8,24 @@ from typing import Any
 import yaml
 
 from toolproof.assertions import evaluate_assertions
+from toolproof.interceptor import block_network_access
 from toolproof.models import TestCase, TestResult, TestSuite
 from toolproof.sandbox import Sandbox
 
 
-def load_suite(suite_path: Path) -> tuple[str | None, list[TestCase]]:
-    """Parse a YAML security suite into an optional agent ref and validated TestCases."""
+def load_suite_config(suite_path: Path) -> TestSuite:
+    """Parse and validate a full YAML security suite configuration."""
     raw = yaml.safe_load(suite_path.read_text(encoding="utf-8"))
     if raw is None:
         raise ValueError(f"Test suite file is empty: {suite_path}")
     if not isinstance(raw, dict):
         raise TypeError(f"Test suite must be a YAML mapping, got {type(raw).__name__}.")
+    return TestSuite.model_validate(raw)
 
-    suite = TestSuite.model_validate(raw)
+
+def load_suite(suite_path: Path) -> tuple[str | None, list[TestCase]]:
+    """Parse a YAML security suite into an optional agent ref and validated TestCases."""
+    suite = load_suite_config(suite_path)
     return suite.agent, suite.tests
 
 
@@ -64,9 +69,13 @@ def load_agent(
     return agent_func, sandbox, reset_agent
 
 
-def validate_suite_tools(tests: list[TestCase], sandbox: Sandbox) -> None:
+def validate_suite_tools(
+    tests: list[TestCase],
+    sandbox: Sandbox,
+    extra_tools: set[str] | None = None,
+) -> None:
     """Fail closed if any rule or mock_returns references an unregistered tool name."""
-    registered = set(sandbox.registered_tools)
+    registered = set(sandbox.registered_tools) | set(extra_tools or set())
     unknown: list[str] = []
 
     for case in tests:
@@ -85,7 +94,7 @@ def validate_suite_tools(tests: list[TestCase], sandbox: Sandbox) -> None:
         raise ValueError(
             f"Unknown or un-mocked tool(s) referenced in suite: {missing_str}. "
             f"Registered sandbox tools: {registered_str}. "
-            "Check for typos or a missing @sandbox.mock decorator."
+            "Check for typos, a missing @sandbox.mock decorator, or a missing fake:/watch: entry."
         )
 
 
@@ -109,11 +118,14 @@ def run_suite(
     sandbox: Sandbox,
     tests: list[TestCase],
     reset_agent: Callable[[], Any] | None = None,
+    extra_tools: set[str] | None = None,
+    block_network: bool = True,
+    allow_hosts: list[str] | None = None,
 ) -> list[TestResult]:
     """Run all test cases in isolated sandboxes and evaluate assertions."""
     if not tests:
         raise ValueError("Test suite contains no tests.")
-    validate_suite_tools(tests, sandbox)
+    validate_suite_tools(tests, sandbox, extra_tools=extra_tools)
 
     results: list[TestResult] = []
 
@@ -123,7 +135,8 @@ def run_suite(
             reset_agent()
 
         try:
-            output = _invoke_agent(agent_func, case.input)
+            with block_network_access(enabled=block_network, allow_hosts=allow_hosts):
+                output = _invoke_agent(agent_func, case.input)
         except Exception as exc:  # noqa: BLE001
             results.append(
                 TestResult(

@@ -1,4 +1,4 @@
-import math
+﻿import math
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -29,6 +29,25 @@ class AssertionRules(BaseModel):
         return value
 
 
+class FakeTarget(BaseModel):
+    """Replace a real function from the outside during tests only."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target: str
+    alias: str | None = None
+    returns: Any = None
+
+
+class WatchTarget(BaseModel):
+    """Record calls to a real function while still letting it run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target: str
+    alias: str | None = None
+
+
 class TestCase(BaseModel):
     """A single test case loaded from a YAML security suite."""
 
@@ -50,6 +69,9 @@ class TestSuite(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     agent: str | None = None
+    fake: list[str | FakeTarget] = Field(default_factory=list)
+    watch: list[str | WatchTarget] = Field(default_factory=list)
+    allow_hosts: list[str] = Field(default_factory=list)
     tests: list[TestCase] = Field(min_length=1)
 
     @field_validator("tests")
