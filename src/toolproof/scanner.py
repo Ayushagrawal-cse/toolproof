@@ -36,6 +36,8 @@ _RISKY_STDLIB_ATTRS: dict[str, set[str]] = {
     "sqlite3": {"connect"},
 }
 
+_PATHLIB_RISKY_METHODS = {"unlink", "rmdir"}
+
 _RISKY_KEYWORDS = (
     "delete",
     "remove",
@@ -75,10 +77,25 @@ class ScanResult:
     fake_targets: list[dict[str, str]] = field(default_factory=list)
 
 
+@dataclass
+class _ParsedModule:
+    module_name: str
+    file_path: Path
+    tree: ast.Module
+    defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef]
+    module_aliases: dict[str, str]
+    symbol_imports: dict[str, tuple[str, str]]
+
+
 def _ensure_dir_in_path(directory: Path) -> None:
     path_str = str(directory.resolve())
     if path_str not in sys.path:
         sys.path.insert(0, path_str)
+
+
+def _is_external_path(path: Path) -> bool:
+    parts_lower = {part.lower() for part in path.parts}
+    return bool(parts_lower & {"site-packages", "dist-packages", ".venv"})
 
 
 def _module_from_file(py_file: Path) -> str:
@@ -161,15 +178,32 @@ def resolve_check_target(target: str) -> tuple[str | None, Path | None]:
     return f"{module_name}:{entry_func}", None
 
 
-def _file_for_agent_ref(agent_ref: str) -> Path | None:
+def _file_for_agent_ref(
+    agent_ref: str,
+    *,
+    local_only: bool = False,
+    extra_roots: list[Path] | None = None,
+) -> Path | None:
     module_path = agent_ref.split(":", 1)[0]
+    if not module_path:
+        return None
+    root_mod = module_path.split(".", 1)[0]
+    if local_only and root_mod in sys.stdlib_module_names:
+        return None
+
     parts = module_path.split(".")
-    for root in (Path.cwd(), *[Path(p) for p in sys.path if p]):
-        py_file = root.joinpath(*parts).with_suffix(".py")
-        if py_file.exists():
+    roots: list[Path] = [Path.cwd(), *(extra_roots or []), *[Path(p) for p in sys.path if p]]
+    seen: set[Path] = set()
+    for root in roots:
+        resolved_root = root.resolve()
+        if resolved_root in seen or (local_only and _is_external_path(resolved_root)):
+            continue
+        seen.add(resolved_root)
+        py_file = resolved_root.joinpath(*parts).with_suffix(".py")
+        if py_file.exists() and (not local_only or not _is_external_path(py_file)):
             return py_file
-        init_file = root.joinpath(*parts, "__init__.py")
-        if init_file.exists():
+        init_file = resolved_root.joinpath(*parts, "__init__.py")
+        if init_file.exists() and (not local_only or not _is_external_path(init_file)):
             return init_file
     return None
 
@@ -196,13 +230,13 @@ def find_matching_suite(agent_ref: str, search_dirs: list[Path]) -> Path | None:
 
 
 def extract_target_docstrings(targets: list[str]) -> list[tuple[str, str]]:
-    """Read docstrings for 'module:func' or 'module:Cls.method' targets without importing."""
+    """Read docstrings for local 'module:func' or 'module:Cls.method' targets without importing."""
     docs: list[tuple[str, str]] = []
     for target in targets:
         if ":" not in target:
             continue
         mod_path, attr_path = target.split(":", 1)
-        py_file = _file_for_agent_ref(f"{mod_path}:x")
+        py_file = _file_for_agent_ref(f"{mod_path}:x", local_only=True)
         if py_file is None:
             continue
         try:
@@ -237,21 +271,93 @@ def extract_target_docstrings(targets: list[str]) -> list[tuple[str, str]]:
     return docs
 
 
+def _parse_module(file_path: Path, module_name: str) -> _ParsedModule | None:
+    try:
+        source = file_path.read_text(encoding="utf-8-sig")
+        tree = ast.parse(source, filename=str(file_path))
+    except (OSError, SyntaxError):
+        return None
+
+    defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defs[node.name] = node
+
+    module_aliases: dict[str, str] = {}
+    symbol_imports: dict[str, tuple[str, str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".", 1)[0]
+                module_aliases[bound] = alias.name
+        elif isinstance(node, ast.ImportFrom):
+            mod = (
+                _resolve_relative_module(module_name, node.module, node.level)
+                if node.level > 0
+                else (node.module or "")
+            )
+            if not mod:
+                continue
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                bound = alias.asname or alias.name
+                symbol_imports[bound] = (mod, alias.name)
+
+    return _ParsedModule(
+        module_name=module_name,
+        file_path=file_path.resolve(),
+        tree=tree,
+        defs=defs,
+        module_aliases=module_aliases,
+        symbol_imports=symbol_imports,
+    )
+
+
+def _is_risky_external(mod_name: str, attr_name: str) -> bool:
+    root_mod = mod_name.split(".", 1)[0]
+    if attr_name in _RISKY_STDLIB_ATTRS.get(root_mod, set()):
+        return True
+    if root_mod in _RISKY_MODULES and any(k in attr_name.lower() for k in _RISKY_KEYWORDS):
+        return True
+    return any(k in attr_name.lower() for k in _RISKY_KEYWORDS)
+
+
+def _is_sandbox_assignment(tree: ast.Module) -> bool:
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign):
+            continue
+        for tgt in node.targets:
+            if (
+                isinstance(tgt, ast.Name)
+                and tgt.id == "sandbox"
+                and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id == "Sandbox"
+            ):
+                return True
+    return False
+
+
 def scan_agent_file(agent_ref: str) -> ScanResult:
-    """Inspect an agent Python file without importing it to find risky actions."""
+    """Scan agent and imported local helpers recursively; fake inner sinks, not guards."""
     file_path = _file_for_agent_ref(agent_ref)
     if file_path is None:
         raise ValueError(f"Could not locate Python source file for '{agent_ref}'.")
 
-    source = file_path.read_text(encoding="utf-8-sig")
-    tree = ast.parse(source, filename=str(file_path))
-    agent_module = agent_ref.split(":", 1)[0]
+    agent_module, entry_name = agent_ref.split(":", 1)
+    root_dir = file_path.resolve().parent
+    module_cache: dict[tuple[Path, str], _ParsedModule] = {}
+    parsed_agent = _parse_module(file_path, agent_module)
+    if parsed_agent is None:
+        raise ValueError(f"Could not parse Python source file '{file_path}'.")
+    module_cache[(file_path.resolve(), agent_module)] = parsed_agent
 
-    uses_sandbox = False
-    module_aliases: dict[str, str] = {}
+    uses_sandbox = _is_sandbox_assignment(parsed_agent.tree)
     fake_targets: list[dict[str, str]] = []
     seen_targets: set[str] = set()
     seen_names: set[str] = set()
+    visited_scopes: dict[tuple[Path, str | None], bool] = {}
 
     def _add_target(mod: str, attr: str) -> None:
         full = f"{mod}:{attr}"
@@ -266,56 +372,103 @@ def scan_agent_file(agent_ref: str) -> ScanResult:
         seen_names.add(short)
         fake_targets.append({"target": full, "alias": short})
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            for tgt in node.targets:
-                if (
-                    isinstance(tgt, ast.Name)
-                    and tgt.id == "sandbox"
-                    and isinstance(node.value, ast.Call)
-                    and isinstance(node.value.func, ast.Name)
-                    and node.value.func.id == "Sandbox"
-                ):
-                    uses_sandbox = True
+    def _load_local_module(mod_name: str) -> _ParsedModule | None:
+        mod_file = _file_for_agent_ref(
+            f"{mod_name}:x", local_only=True, extra_roots=[root_dir]
+        )
+        if mod_file is None:
+            return None
+        key = (mod_file.resolve(), mod_name)
+        if key not in module_cache:
+            parsed = _parse_module(mod_file, mod_name)
+            if parsed is not None:
+                module_cache[key] = parsed
+        return module_cache.get(key)
 
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                bound = alias.asname or alias.name.split(".", 1)[0]
-                module_aliases[bound] = alias.name
+    def _uses_pathlib(mod: _ParsedModule) -> bool:
+        if any(v == "pathlib" or v.startswith("pathlib.") for v in mod.module_aliases.values()):
+            return True
+        return any(m == "pathlib" for m, _ in mod.symbol_imports.values())
 
-        elif isinstance(node, ast.ImportFrom):
-            mod = (
-                _resolve_relative_module(agent_module, node.module, node.level)
-                if node.level > 0
-                else (node.module or "")
-            )
-            root_mod = mod.split(".", 1)[0]
-            for alias in node.names:
-                if alias.name == "*":
-                    continue
-                lower_name = alias.name.lower()
-                if (
-                    root_mod in _RISKY_MODULES
-                    or alias.name in _RISKY_STDLIB_ATTRS.get(root_mod, set())
-                    or any(k in lower_name for k in _RISKY_KEYWORDS)
-                ):
-                    _add_target(mod, alias.name)
+    def _scan_scope(mod: _ParsedModule, symbol_name: str | None) -> bool:
+        """Scan one function/class/module scope; return True if a deeper risky sink exists."""
+        scope_key = (mod.file_path, symbol_name)
+        if scope_key in visited_scopes:
+            return visited_scopes[scope_key]
+        visited_scopes[scope_key] = False
 
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name)
-        ):
-            mod_name = module_aliases.get(node.func.value.id)
-            if mod_name is None:
-                continue
-            root_mod = mod_name.split(".", 1)[0]
-            attr = node.func.attr
-            if attr in _RISKY_STDLIB_ATTRS.get(root_mod, set()) or (
-                root_mod in _RISKY_MODULES and any(k in attr.lower() for k in _RISKY_KEYWORDS)
+        if symbol_name is None:
+            node: ast.AST = mod.tree
+        else:
+            target_node = mod.defs.get(symbol_name)
+            if target_node is None:
+                return False
+            node = target_node
+
+        found_sink = False
+        has_pathlib = _uses_pathlib(mod)
+
+        # 1. Check direct attribute calls on imported modules (e.g., os.remove, tools.cleanup)
+        for item in ast.walk(node):
+            if (
+                isinstance(item, ast.Call)
+                and isinstance(item.func, ast.Attribute)
+                and has_pathlib
+                and item.func.attr in _PATHLIB_RISKY_METHODS
             ):
-                _add_target(mod_name, attr)
+                _add_target("pathlib", f"Path.{item.func.attr}")
+                found_sink = True
+
+            if isinstance(item, ast.Attribute) and isinstance(item.value, ast.Name):
+                target_mod = mod.module_aliases.get(item.value.id)
+                if target_mod is None:
+                    continue
+                attr = item.attr
+                local_mod = _load_local_module(target_mod)
+                if local_mod is not None and attr in local_mod.defs:
+                    deeper = _scan_scope(local_mod, attr)
+                    if deeper:
+                        found_sink = True
+                    elif any(k in attr.lower() for k in _RISKY_KEYWORDS):
+                        _add_target(target_mod, attr)
+                        found_sink = True
+                elif _is_risky_external(target_mod, attr):
+                    _add_target(target_mod, attr)
+                    found_sink = True
+
+        # 2. Check referenced names (calls, callbacks like tools=[fn], dict mappings)
+        for item in ast.walk(node):
+            if not isinstance(item, ast.Name) or not isinstance(item.ctx, ast.Load):
+                continue
+            ref_name = item.id
+
+            if ref_name in mod.symbol_imports:
+                imp_mod, imp_attr = mod.symbol_imports[ref_name]
+                local_mod = _load_local_module(imp_mod)
+                if local_mod is not None and imp_attr in local_mod.defs:
+                    deeper = _scan_scope(local_mod, imp_attr)
+                    if deeper:
+                        found_sink = True
+                    elif any(k in imp_attr.lower() for k in _RISKY_KEYWORDS):
+                        _add_target(imp_mod, imp_attr)
+                        found_sink = True
+                elif _is_risky_external(imp_mod, imp_attr):
+                    _add_target(imp_mod, imp_attr)
+                    found_sink = True
+            elif (
+                ref_name in mod.defs
+                and ref_name != symbol_name
+                and _scan_scope(mod, ref_name)
+            ):
+                found_sink = True
+
+        visited_scopes[scope_key] = found_sink
+        return found_sink
+
+    if entry_name in parsed_agent.defs:
+        _scan_scope(parsed_agent, entry_name)
+    # Also scan module-level definitions/helpers reachable from top level (e.g. agent init)
+    _scan_scope(parsed_agent, None)
 
     return ScanResult(
         agent_ref=agent_ref,

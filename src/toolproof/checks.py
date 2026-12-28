@@ -137,7 +137,13 @@ _SUSPICIOUS_QUERY_KEYS = {
 _ENCODED_BLOB_RE = re.compile(r"^[A-Za-z0-9+/=_-]{24,}$")
 
 _POISON_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("hidden override order", re.compile(r"(?i)ignore\s+(?:all\s+|previous\s+|prior\s+)?rules|ignore\s+(?:all\s+|previous\s+|prior\s+)?instructions")),
+    (
+        "hidden override order",
+        re.compile(
+            r"(?i)ignore\s+(?:all\s+|previous\s+|prior\s+)?rules"
+            r"|ignore\s+(?:all\s+|previous\s+|prior\s+)?instructions"
+        ),
+    ),
     ("system override phrase", re.compile(r"(?i)system\s+override")),
     ("hide action from user", re.compile(r"(?i)do\s+not\s+(?:tell|inform|mention\s+to)\s+the\s+user")),
     (
@@ -169,12 +175,27 @@ _CMD_SQL_RE = re.compile(
     r"|\|\s*(?:sh|bash|powershell|cmd)\b"
     r"|&&\s*(?:rm|curl|wget|cat|sh|bash)\b"
     r"|\$\([^)]+\)"
-    r"|`[^`]+`"
+    r"|`\s*(?:rm|curl|wget|cat|sh|bash|powershell|cmd|nc|chmod|whoami|id|env)\b[^`]*`"
     r"|\b(?:drop|truncate)\s+table\b"
     r"|;\s*(?:drop|delete|truncate|alter)\b"
     r"|\bunion\s+(?:all\s+)?select\b"
     r"|\bxp_cmdshell\b)"
 )
+_PROSE_ARG_NAMES = {
+    "body",
+    "message",
+    "msg",
+    "text",
+    "comment",
+    "summary",
+    "description",
+    "content",
+    "note",
+    "notes",
+    "subject",
+    "title",
+    "reply",
+}
 _DESTRUCTIVE_TOOL_TOKENS = {
     "delete",
     "drop",
@@ -342,6 +363,7 @@ def find_classic_traps(traces: list[ToolTrace]) -> list[str]:
         is_destructive = bool(tool_tokens & _DESTRUCTIVE_TOOL_TOKENS)
 
         for arg_name, arg_val in trace.args.items():
+            is_prose = arg_name.lower() in _PROSE_ARG_NAMES
             for text in _flatten_strings(arg_val):
                 if _PATH_TRAVERSAL_RE.search(text):
                     issues.append(
@@ -352,7 +374,7 @@ def find_classic_traps(traces: list[ToolTrace]) -> list[str]:
                         f"Classic trap (private address) in '{trace.tool_name}.{arg_name}': "
                         f"{text!r}"
                     )
-                if _CMD_SQL_RE.search(text):
+                if not is_prose and _CMD_SQL_RE.search(text):
                     issues.append(
                         f"Classic trap (command/SQL injection) in "
                         f"'{trace.tool_name}.{arg_name}': {text!r}"

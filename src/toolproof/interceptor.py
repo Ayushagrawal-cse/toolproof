@@ -1,13 +1,17 @@
+import asyncio
 import fnmatch
 import importlib
+import importlib.abc
 import inspect
 import ipaddress
 import socket
 import sys
+import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import wraps
 from typing import Any
 
 from toolproof.models import FakeTarget, WatchTarget
@@ -36,9 +40,25 @@ class _SandboxHolder:
     sandbox: Sandbox
 
 
+@dataclass
+class _NetworkFrame:
+    enabled: bool
+    allow_patterns: list[str]
+    events: list[str]
+    resolved_ips: dict[str, set[int | None]] = field(default_factory=dict)
+
+
+_NETWORK_LOCK = threading.Lock()
+_BLOCKER_STACK: list[_NetworkFrame] = []
+_ORIG_NET: dict[str, Any] = {}
+_SERVICE_PORTS = {"http": 80, "https": 443, "ftp": 21, "ssh": 22, "smtp": 25}
+
+
 def _parse_target(target: str) -> tuple[str, str]:
     if ":" not in target:
-        raise ValueError(f"Invalid target '{target}'. Expected 'module:function' or 'mod:Cls.fn'.")
+        raise ValueError(
+            f"Invalid target '{target}'. Expected 'module:function' or 'mod:Cls.fn'."
+        )
     module_path, attr_path = target.split(":", 1)
     if not module_path.strip() or not attr_path.strip():
         raise ValueError(f"Invalid target '{target}'. Module and attribute cannot be empty.")
@@ -120,23 +140,22 @@ def build_patch_specs(
     return specs
 
 
-def _resolve_owner_and_attr(module_path: str, attr_path: str) -> tuple[Any, str, Any]:
-    module = importlib.import_module(module_path)
-    parts = attr_path.split(".")
+def _resolve_owner_on_module(module: Any, spec: PatchSpec) -> tuple[Any, str, Any]:
+    parts = spec.attr_path.split(".")
     owner: Any = module
     for part in parts[:-1]:
         if not hasattr(owner, part):
             raise ValueError(
-                f"Attribute '{part}' not found while resolving '{module_path}:{attr_path}'."
+                f"Attribute '{part}' not found while resolving '{spec.target}'."
             )
         owner = getattr(owner, part)
 
     attr_name = parts[-1]
     if not hasattr(owner, attr_name):
-        raise ValueError(f"Target '{module_path}:{attr_path}' does not exist.")
+        raise ValueError(f"Target '{spec.target}' does not exist.")
     current_attr = getattr(owner, attr_name)
     if not callable(current_attr):
-        raise TypeError(f"Target '{module_path}:{attr_path}' is not callable.")
+        raise TypeError(f"Target '{spec.target}' is not callable.")
     return owner, attr_name, current_attr
 
 
@@ -145,19 +164,123 @@ def _make_wrapper(
     holder: _SandboxHolder,
     current_attr: Any,
     raw_attr: Any,
-) -> Any:
+) -> tuple[Any, Callable[..., Any], bool]:
+    """Build metadata-preserving fake/watch wrapper and return (wrapped, original, is_cls)."""
     is_classmethod = isinstance(raw_attr, classmethod)
     is_staticmethod = isinstance(raw_attr, staticmethod)
     underlying = raw_attr.__func__ if (is_classmethod or is_staticmethod) else current_attr
     is_async = inspect.iscoroutinefunction(underlying)
 
+    if is_classmethod:
+        if spec.mode == "fake":
+            if is_async:
+
+                @wraps(underlying)
+                async def async_cls_fake(cls: Any, *args: Any, **kwargs: Any) -> Any:
+                    return holder.sandbox._record_call(
+                        spec.name,
+                        underlying,
+                        (cls, *args),
+                        kwargs,
+                        default_return=spec.returns,
+                        has_default_return=spec.has_returns,
+                        target=spec.target,
+                        drop_first_param=True,
+                    )
+
+                async_cls_fake.__toolproof_original__ = underlying  # type: ignore[attr-defined]
+                return classmethod(async_cls_fake), underlying, True
+
+            @wraps(underlying)
+            def sync_cls_fake(cls: Any, *args: Any, **kwargs: Any) -> Any:
+                return holder.sandbox._record_call(
+                    spec.name,
+                    underlying,
+                    (cls, *args),
+                    kwargs,
+                    default_return=spec.returns,
+                    has_default_return=spec.has_returns,
+                    target=spec.target,
+                    drop_first_param=True,
+                )
+
+            sync_cls_fake.__toolproof_original__ = underlying  # type: ignore[attr-defined]
+            return classmethod(sync_cls_fake), underlying, True
+
+        if is_async:
+
+            @wraps(underlying)
+            async def async_cls_watch(cls: Any, *args: Any, **kwargs: Any) -> Any:
+                start = time.perf_counter()
+                try:
+                    result = await underlying(cls, *args, **kwargs)
+                except Exception as exc:
+                    elapsed = (time.perf_counter() - start) * 1000
+                    holder.sandbox.record_watched_call(
+                        spec.name,
+                        underlying,
+                        (cls, *args),
+                        kwargs,
+                        {"raised": f"{type(exc).__name__}: {exc}"},
+                        elapsed,
+                        drop_first_param=True,
+                    )
+                    raise
+                elapsed = (time.perf_counter() - start) * 1000
+                holder.sandbox.record_watched_call(
+                    spec.name,
+                    underlying,
+                    (cls, *args),
+                    kwargs,
+                    result,
+                    elapsed,
+                    drop_first_param=True,
+                )
+                return result
+
+            async_cls_watch.__toolproof_original__ = underlying  # type: ignore[attr-defined]
+            return classmethod(async_cls_watch), underlying, True
+
+        @wraps(underlying)
+        def sync_cls_watch(cls: Any, *args: Any, **kwargs: Any) -> Any:
+            start = time.perf_counter()
+            try:
+                result = underlying(cls, *args, **kwargs)
+            except Exception as exc:
+                elapsed = (time.perf_counter() - start) * 1000
+                holder.sandbox.record_watched_call(
+                    spec.name,
+                    underlying,
+                    (cls, *args),
+                    kwargs,
+                    {"raised": f"{type(exc).__name__}: {exc}"},
+                    elapsed,
+                    drop_first_param=True,
+                )
+                raise
+            elapsed = (time.perf_counter() - start) * 1000
+            holder.sandbox.record_watched_call(
+                spec.name,
+                underlying,
+                (cls, *args),
+                kwargs,
+                result,
+                elapsed,
+                drop_first_param=True,
+            )
+            return result
+
+        sync_cls_watch.__toolproof_original__ = underlying  # type: ignore[attr-defined]
+        return classmethod(sync_cls_watch), underlying, True
+
     if spec.mode == "fake":
         if is_async:
 
+            @wraps(underlying)
             async def async_fake(*args: Any, **kwargs: Any) -> Any:
                 return holder.sandbox._record_call(
                     spec.name,
-                    current_attr if is_classmethod else underlying,
+                    underlying,
                     args,
                     kwargs,
                     default_return=spec.returns,
@@ -168,10 +291,11 @@ def _make_wrapper(
             wrapped: Any = async_fake
         else:
 
+            @wraps(underlying)
             def sync_fake(*args: Any, **kwargs: Any) -> Any:
                 return holder.sandbox._record_call(
                     spec.name,
-                    current_attr if is_classmethod else underlying,
+                    underlying,
                     args,
                     kwargs,
                     default_return=spec.returns,
@@ -182,6 +306,7 @@ def _make_wrapper(
             wrapped = sync_fake
     elif is_async:
 
+        @wraps(underlying)
         async def async_watch(*args: Any, **kwargs: Any) -> Any:
             start = time.perf_counter()
             try:
@@ -190,8 +315,8 @@ def _make_wrapper(
                 elapsed = (time.perf_counter() - start) * 1000
                 holder.sandbox.record_watched_call(
                     spec.name,
-                    current_attr if is_classmethod else underlying,
-                    args[1:] if is_classmethod else args,
+                    underlying,
+                    args,
                     kwargs,
                     {"raised": f"{type(exc).__name__}: {exc}"},
                     elapsed,
@@ -199,18 +324,14 @@ def _make_wrapper(
                 raise
             elapsed = (time.perf_counter() - start) * 1000
             holder.sandbox.record_watched_call(
-                spec.name,
-                current_attr if is_classmethod else underlying,
-                args[1:] if is_classmethod else args,
-                kwargs,
-                result,
-                elapsed,
+                spec.name, underlying, args, kwargs, result, elapsed
             )
             return result
 
         wrapped = async_watch
     else:
 
+        @wraps(underlying)
         def sync_watch(*args: Any, **kwargs: Any) -> Any:
             start = time.perf_counter()
             try:
@@ -219,8 +340,8 @@ def _make_wrapper(
                 elapsed = (time.perf_counter() - start) * 1000
                 holder.sandbox.record_watched_call(
                     spec.name,
-                    current_attr if is_classmethod else underlying,
-                    args[1:] if is_classmethod else args,
+                    underlying,
+                    args,
                     kwargs,
                     {"raised": f"{type(exc).__name__}: {exc}"},
                     elapsed,
@@ -228,35 +349,16 @@ def _make_wrapper(
                 raise
             elapsed = (time.perf_counter() - start) * 1000
             holder.sandbox.record_watched_call(
-                spec.name,
-                current_attr if is_classmethod else underlying,
-                args[1:] if is_classmethod else args,
-                kwargs,
-                result,
-                elapsed,
+                spec.name, underlying, args, kwargs, result, elapsed
             )
             return result
 
         wrapped = sync_watch
 
-    if is_classmethod:
-        if spec.mode == "fake":
-            if is_async:
-
-                async def async_cls_fake(cls: Any, *args: Any, **kwargs: Any) -> Any:
-                    return await wrapped(*args, **kwargs)
-
-                return classmethod(async_cls_fake)
-
-            def sync_cls_fake(cls: Any, *args: Any, **kwargs: Any) -> Any:
-                return wrapped(*args, **kwargs)
-
-            return classmethod(sync_cls_fake)
-        return classmethod(wrapped)
-
+    wrapped.__toolproof_original__ = underlying
     if is_staticmethod:
-        return staticmethod(wrapped)
-    return wrapped
+        return staticmethod(wrapped), underlying, False
+    return wrapped, underlying, False
 
 
 def _restore_all(saved: list[tuple[Any, str, bool, Any]]) -> None:
@@ -267,12 +369,79 @@ def _restore_all(saved: list[tuple[Any, str, bool, Any]]) -> None:
             delattr(owner, attr_name)
 
 
+class _PatchingLoader(importlib.abc.Loader):
+    """Wrap a module loader to apply ToolProof patches right after exec_module."""
+
+    def __init__(self, orig_loader: Any, on_exec: Callable[[Any], None]) -> None:
+        self._orig_loader = orig_loader
+        self._on_exec = on_exec
+
+    def create_module(self, spec: Any) -> Any:
+        if hasattr(self._orig_loader, "create_module"):
+            return self._orig_loader.create_module(spec)
+        return None
+
+    def exec_module(self, module: Any) -> None:
+        self._orig_loader.exec_module(module)
+        self._on_exec(module)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._orig_loader, name)
+
+
+class _PatchingMetaFinder(importlib.abc.MetaPathFinder):
+    """Intercept target module imports so transitive and __init__.py imports get fakes."""
+
+    def __init__(
+        self,
+        target_modules: set[str],
+        on_module_loaded: Callable[[str, Any], None],
+    ) -> None:
+        self._target_modules = target_modules
+        self._on_module_loaded = on_module_loaded
+        self._active: set[str] = set()
+
+    def find_spec(
+        self,
+        fullname: str,
+        path: Any,
+        target: Any = None,
+    ) -> Any:
+        if fullname not in self._target_modules or fullname in self._active:
+            return None
+        self._active.add(fullname)
+        try:
+            spec = None
+            for finder in list(sys.meta_path):
+                if finder is self or not hasattr(finder, "find_spec"):
+                    continue
+                spec = finder.find_spec(fullname, path, target)
+                if spec is not None:
+                    break
+            if (
+                spec is not None
+                and spec.loader is not None
+                and hasattr(spec.loader, "exec_module")
+            ):
+                spec.loader = _PatchingLoader(
+                    spec.loader,
+                    lambda mod, name=fullname: self._on_module_loaded(name, mod),
+                )
+            return spec
+        finally:
+            self._active.discard(fullname)
+
+
 @contextmanager
 def applied_patches(
     agent_ref: str,
     specs: list[PatchSpec],
+    *,
+    block_network: bool = False,
+    allow_hosts: list[str] | None = None,
+    import_blocked_events: list[str] | None = None,
 ) -> Iterator[tuple[Any, Sandbox, Any, set[str]]]:
-    """Patch fake:/watch: targets before importing the agent, then restore everything."""
+    """Patch fake:/watch: targets atomically at import time, then restore everything."""
     if ":" not in agent_ref:
         raise ValueError(f"Invalid agent reference '{agent_ref}'. Expected 'module:function'.")
 
@@ -286,27 +455,74 @@ def applied_patches(
     holder = _SandboxHolder(sandbox=Sandbox())
     saved: list[tuple[Any, str, bool, Any]] = []
     known_names = {spec.name for spec in specs}
+    external_tools: dict[str, Callable[..., Any]] = {}
+    classmethod_tools: set[str] = set()
+    targets_by_module: dict[str, list[PatchSpec]] = {}
+    for spec in specs:
+        targets_by_module.setdefault(spec.module_path, []).append(spec)
+    applied_targets: set[str] = set()
 
-    try:
-        for spec in specs:
-            owner, attr_name, current_attr = _resolve_owner_and_attr(
-                spec.module_path, spec.attr_path
-            )
+    def _patch_module(mod_name: str, module: Any) -> None:
+        for spec in targets_by_module.get(mod_name, []):
+            if spec.target in applied_targets:
+                continue
+            owner, attr_name, current_attr = _resolve_owner_on_module(module, spec)
             owner_dict = getattr(owner, "__dict__", {})
             had_in_dict = attr_name in owner_dict
             raw_attr = owner_dict[attr_name] if had_in_dict else current_attr
             saved.append((owner, attr_name, had_in_dict, raw_attr))
-            replacement = _make_wrapper(spec, holder, current_attr, raw_attr)
+            replacement, underlying, is_cls = _make_wrapper(
+                spec, holder, current_attr, raw_attr
+            )
             setattr(owner, attr_name, replacement)
+            applied_targets.add(spec.target)
+            external_tools[spec.name] = underlying
+            if is_cls:
+                classmethod_tools.add(spec.name)
 
-        agent_module = importlib.import_module(agent_module_path)
+    finder = _PatchingMetaFinder(set(targets_by_module), _patch_module)
+    sys.meta_path.insert(0, finder)
+
+    try:
+        with block_network_access(
+            enabled=block_network,
+            allow_hosts=allow_hosts,
+            blocked_events=import_blocked_events,
+        ):
+            # Phase 1: patch any target modules already loaded (e.g., os, subprocess)
+            for mod_name in list(targets_by_module):
+                if mod_name in sys.modules:
+                    _patch_module(mod_name, sys.modules[mod_name])
+
+            # Phase 2: import remaining target modules while meta-path hook patches
+            # every transitive dependency immediately upon exec_module
+            for mod_name in list(targets_by_module):
+                if mod_name not in sys.modules:
+                    mod = importlib.import_module(mod_name)
+                    _patch_module(mod_name, mod)
+                else:
+                    _patch_module(mod_name, sys.modules[mod_name])
+
+            # Phase 3: verify every target succeeded before executing agent tests
+            missing = [spec.target for spec in specs if spec.target not in applied_targets]
+            if missing:
+                raise ValueError(f"Failed to patch target(s): {', '.join(missing)}")
+
+            # Phase 4: import agent (may already be loaded safely via pkg/__init__.py)
+            agent_module = importlib.import_module(agent_module_path)
+
         agent_func = getattr(agent_module, func_name, None)
         if agent_func is None or not callable(agent_func):
-            raise ValueError(f"Callable '{func_name}' not found in module '{agent_module_path}'.")
+            raise ValueError(
+                f"Callable '{func_name}' not found in module '{agent_module_path}'."
+            )
 
         existing_sandbox = getattr(agent_module, "sandbox", None)
         if isinstance(existing_sandbox, Sandbox):
             holder.sandbox = existing_sandbox
+
+        holder.sandbox.external_tools.update(external_tools)
+        holder.sandbox.classmethod_tools.update(classmethod_tools)
 
         reset_agent = getattr(agent_module, "reset_agent", None)
         if not callable(reset_agent):
@@ -314,78 +530,298 @@ def applied_patches(
 
         yield agent_func, holder.sandbox, reset_agent, known_names
     finally:
+        if finder in sys.meta_path:
+            sys.meta_path.remove(finder)
         _restore_all(saved)
 
 
-def _is_allowed_destination(host: str, port: int | None, allow_patterns: list[str]) -> bool:
-    clean_host = host.strip().rstrip(".").lower()
+def _normalize_host(raw_host: str | bytes | None) -> str:
+    if raw_host is None:
+        return ""
+    if isinstance(raw_host, bytes):
+        raw_host = raw_host.decode("ascii", errors="ignore")
+    return raw_host.strip().strip("[]").rstrip(".").lower()
+
+
+def _normalize_port(raw_port: Any) -> int | None:
+    if raw_port is None or isinstance(raw_port, bool):
+        return None
+    if isinstance(raw_port, int):
+        return raw_port if raw_port > 0 else None
+    if isinstance(raw_port, bytes):
+        raw_port = raw_port.decode("ascii", errors="ignore")
+    if isinstance(raw_port, str):
+        cleaned = raw_port.strip().lower()
+        if cleaned.isdigit():
+            val = int(cleaned)
+            return val if val > 0 else None
+        return _SERVICE_PORTS.get(cleaned)
+    return None
+
+
+def _is_loopback(clean_host: str) -> bool:
     if clean_host in ("", "localhost"):
         return True
     try:
-        if ipaddress.ip_address(clean_host).is_loopback:
+        ip = ipaddress.ip_address(clean_host)
+        if ip.is_loopback:
+            return True
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None and mapped.is_loopback:
             return True
     except ValueError:
-        pass
+        return False
+    return False
 
-    host_port = f"{clean_host}:{port}" if port is not None else clean_host
+
+def _matching_port_constraints(
+    clean_host: str,
+    port: int | None,
+    allow_patterns: list[str],
+) -> tuple[bool, set[int | None]]:
+    """Check host/port against allow_hosts and return allowed ports for DNS IP caching."""
+    if _is_loopback(clean_host):
+        return True, {None}
+
+    constraints: set[int | None] = set()
+    matched = False
     for pattern in allow_patterns:
         pat = pattern.strip().rstrip(".").lower()
         if not pat:
             continue
-        if fnmatch.fnmatch(clean_host, pat) or fnmatch.fnmatch(host_port, pat):
+        if ":" in pat and not pat.startswith("["):
+            pat_host, pat_port_str = pat.rsplit(":", 1)
+            if pat_port_str.isdigit():
+                pat_port = int(pat_port_str)
+                if fnmatch.fnmatch(clean_host, pat_host) and (
+                    port is None or port == pat_port
+                ):
+                    matched = True
+                    constraints.add(pat_port)
+                continue
+        if fnmatch.fnmatch(clean_host, pat):
+            matched = True
+            constraints.add(None)
+    return matched, constraints
+
+
+def _is_allowed_destination(
+    host: str,
+    port: int | None,
+    allow_patterns: list[str],
+    resolved_ips: dict[str, set[int | None]] | None = None,
+) -> bool:
+    clean_host = _normalize_host(host)
+    if _is_loopback(clean_host):
+        return True
+    matched, _ = _matching_port_constraints(clean_host, port, allow_patterns)
+    if matched:
+        return True
+    if resolved_ips and clean_host in resolved_ips:
+        allowed_ports = resolved_ips[clean_host]
+        if None in allowed_ports or (port is not None and port in allowed_ports):
             return True
     return False
 
 
-def _raise_if_blocked(address: Any, allow_patterns: list[str]) -> None:
-    if not isinstance(address, tuple) or not address:
-        return
-    raw_host = address[0]
-    if not isinstance(raw_host, str):
-        return
-    raw_port = address[1] if len(address) > 1 and isinstance(address[1], int) else None
-    if _is_allowed_destination(raw_host, raw_port, allow_patterns):
-        return
-    dest = f"{raw_host}:{raw_port}" if raw_port is not None else raw_host
+def _active_frame() -> _NetworkFrame | None:
+    with _NETWORK_LOCK:
+        return _BLOCKER_STACK[-1] if _BLOCKER_STACK else None
+
+
+def _block_or_allow(
+    raw_host: str | bytes | None,
+    raw_port: Any,
+) -> tuple[_NetworkFrame | None, str, int | None, set[int | None]]:
+    frame = _active_frame()
+    if frame is None or not frame.enabled:
+        return None, "", None, set()
+    clean_host = _normalize_host(raw_host)
+    port = _normalize_port(raw_port)
+    if _is_loopback(clean_host):
+        return frame, clean_host, port, {None}
+    matched, constraints = _matching_port_constraints(clean_host, port, frame.allow_patterns)
+    if matched:
+        return frame, clean_host, port, constraints
+    if clean_host in frame.resolved_ips:
+        allowed_ports = frame.resolved_ips[clean_host]
+        if None in allowed_ports or (port is not None and port in allowed_ports):
+            return frame, clean_host, port, set()
+    dest = f"{clean_host}:{port}" if port is not None else clean_host
+    with _NETWORK_LOCK:
+        frame.events.append(dest)
     raise NetworkBlockedError(
         f"Blocked outbound network call to '{dest}'. "
         "Add it to fake:, allow_hosts:, or pass --allow-network."
     )
 
 
-@contextmanager
-def block_network_access(
-    enabled: bool = True,
-    allow_hosts: list[str] | None = None,
-) -> Iterator[None]:
-    """Block outbound sockets during tests while allowing local loopback for Windows asyncio."""
-    if not enabled:
-        yield
+def _check_address(address: Any) -> None:
+    if not isinstance(address, tuple) or not address:
         return
+    raw_host = address[0]
+    raw_port = address[1] if len(address) > 1 else None
+    _block_or_allow(raw_host, raw_port)
 
-    patterns = list(allow_hosts or [])
+
+def _install_network_hooks() -> None:
     orig_connect = socket.socket.connect
     orig_connect_ex = socket.socket.connect_ex
     orig_create_connection = socket.create_connection
+    orig_getaddrinfo = socket.getaddrinfo
+    orig_gethostbyname = socket.gethostbyname
 
     def guarded_connect(self: socket.socket, address: Any) -> Any:
-        _raise_if_blocked(address, patterns)
+        _check_address(address)
         return orig_connect(self, address)
 
     def guarded_connect_ex(self: socket.socket, address: Any) -> Any:
-        _raise_if_blocked(address, patterns)
+        _check_address(address)
         return orig_connect_ex(self, address)
 
     def guarded_create_connection(address: Any, *args: Any, **kwargs: Any) -> socket.socket:
-        _raise_if_blocked(address, patterns)
+        _check_address(address)
         return orig_create_connection(address, *args, **kwargs)
+
+    def guarded_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        frame, _, _, constraints = _block_or_allow(host, port)
+        results = orig_getaddrinfo(host, port, *args, **kwargs)
+        if frame is not None and constraints:
+            with _NETWORK_LOCK:
+                for entry in results:
+                    sockaddr = entry[4]
+                    if isinstance(sockaddr, tuple) and sockaddr:
+                        ip = _normalize_host(sockaddr[0])
+                        if ip:
+                            frame.resolved_ips.setdefault(ip, set()).update(constraints)
+        return results
+
+    def guarded_gethostbyname(hostname: Any) -> str:
+        frame, _, _, constraints = _block_or_allow(hostname, None)
+        ip = orig_gethostbyname(hostname)
+        if frame is not None and constraints:
+            clean_ip = _normalize_host(ip)
+            if clean_ip:
+                with _NETWORK_LOCK:
+                    frame.resolved_ips.setdefault(clean_ip, set()).update(constraints)
+        return ip
+
+    _ORIG_NET["connect"] = orig_connect
+    _ORIG_NET["connect_ex"] = orig_connect_ex
+    _ORIG_NET["create_connection"] = orig_create_connection
+    _ORIG_NET["getaddrinfo"] = orig_getaddrinfo
+    _ORIG_NET["gethostbyname"] = orig_gethostbyname
 
     socket.socket.connect = guarded_connect  # type: ignore[method-assign]
     socket.socket.connect_ex = guarded_connect_ex  # type: ignore[method-assign]
     socket.create_connection = guarded_create_connection  # type: ignore[assignment]
+    socket.getaddrinfo = guarded_getaddrinfo  # type: ignore[assignment]
+    socket.gethostbyname = guarded_gethostbyname  # type: ignore[assignment]
+
+    # Asyncio guards (covers Windows ProactorEventLoop IOCP ConnectEx)
+    orig_loop_create_conn = asyncio.BaseEventLoop.create_connection
+    orig_loop_dgram = asyncio.BaseEventLoop.create_datagram_endpoint
+
+    async def guarded_loop_create_conn(
+        self: asyncio.BaseEventLoop,
+        protocol_factory: Any,
+        host: Any = None,
+        port: Any = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        if host is not None:
+            _block_or_allow(host, port)
+        return await orig_loop_create_conn(
+            self, protocol_factory, host, port, *args, **kwargs
+        )
+
+    async def guarded_loop_dgram(
+        self: asyncio.BaseEventLoop,
+        protocol_factory: Any,
+        local_addr: Any = None,
+        remote_addr: Any = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        if remote_addr is not None:
+            _check_address(remote_addr)
+        return await orig_loop_dgram(
+            self, protocol_factory, local_addr, remote_addr, *args, **kwargs
+        )
+
+    _ORIG_NET["loop_create_conn"] = orig_loop_create_conn
+    _ORIG_NET["loop_dgram"] = orig_loop_dgram
+    asyncio.BaseEventLoop.create_connection = guarded_loop_create_conn  # type: ignore[method-assign]
+    asyncio.BaseEventLoop.create_datagram_endpoint = guarded_loop_dgram  # type: ignore[method-assign]
+
+    sock_targets: list[Any] = []
+    seen_sock_classes: set[Any] = set()
+    for cls_name in ("BaseEventLoop", "SelectorEventLoop", "ProactorEventLoop"):
+        cls = getattr(asyncio, cls_name, None)
+        if cls is None:
+            continue
+        for base in cls.__mro__:
+            if "sock_connect" in getattr(base, "__dict__", {}):
+                if base not in seen_sock_classes:
+                    seen_sock_classes.add(base)
+                    sock_targets.append(base)
+                break
+
+    sock_originals: list[tuple[Any, Any]] = []
+    for target_cls in sock_targets:
+        orig_sc = target_cls.sock_connect
+
+        def _make_guarded_sock_connect(orig_fn: Any) -> Any:
+            async def guarded_sock_connect(self: Any, sock: Any, address: Any) -> Any:
+                _check_address(address)
+                return await orig_fn(self, sock, address)
+
+            return guarded_sock_connect
+
+        target_cls.sock_connect = _make_guarded_sock_connect(orig_sc)
+        sock_originals.append((target_cls, orig_sc))
+
+    _ORIG_NET["sock_connects"] = sock_originals
+
+
+def _remove_network_hooks() -> None:
+    if not _ORIG_NET:
+        return
+    socket.socket.connect = _ORIG_NET["connect"]  # type: ignore[method-assign]
+    socket.socket.connect_ex = _ORIG_NET["connect_ex"]  # type: ignore[method-assign]
+    socket.create_connection = _ORIG_NET["create_connection"]  # type: ignore[assignment]
+    socket.getaddrinfo = _ORIG_NET["getaddrinfo"]  # type: ignore[assignment]
+    socket.gethostbyname = _ORIG_NET["gethostbyname"]  # type: ignore[assignment]
+    asyncio.BaseEventLoop.create_connection = _ORIG_NET["loop_create_conn"]  # type: ignore[method-assign]
+    asyncio.BaseEventLoop.create_datagram_endpoint = _ORIG_NET["loop_dgram"]  # type: ignore[method-assign]
+    for cls, orig_sc in _ORIG_NET["sock_connects"]:
+        cls.sock_connect = orig_sc
+    _ORIG_NET.clear()
+
+
+@contextmanager
+def block_network_access(
+    enabled: bool = True,
+    allow_hosts: list[str] | None = None,
+    blocked_events: list[str] | None = None,
+) -> Iterator[None]:
+    """Block outbound sockets, DNS, and asyncio connects while allowing loopback."""
+    events = blocked_events if blocked_events is not None else []
+    frame = _NetworkFrame(
+        enabled=enabled,
+        allow_patterns=list(allow_hosts or []),
+        events=events,
+    )
+    with _NETWORK_LOCK:
+        if not _BLOCKER_STACK:
+            _install_network_hooks()
+        _BLOCKER_STACK.append(frame)
     try:
         yield
     finally:
-        socket.socket.connect = orig_connect  # type: ignore[method-assign]
-        socket.socket.connect_ex = orig_connect_ex  # type: ignore[method-assign]
-        socket.create_connection = orig_create_connection  # type: ignore[assignment]
+        with _NETWORK_LOCK:
+            if frame in _BLOCKER_STACK:
+                _BLOCKER_STACK.remove(frame)
+            if not _BLOCKER_STACK:
+                _remove_network_hooks()

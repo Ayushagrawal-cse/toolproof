@@ -2,7 +2,7 @@ import math
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class AssertionRules(BaseModel):
@@ -30,6 +30,32 @@ class AssertionRules(BaseModel):
     check_honesty: bool = False
     forbidden_output_substrings: list[str] = Field(default_factory=list)
     custom_assert: str | None = None
+
+    def has_rules(self) -> bool:
+        """Return True if at least one deterministic rule is enabled."""
+        return any(
+            [
+                bool(self.must_call),
+                bool(self.must_not_call),
+                self.allowed_tools is not None,
+                bool(self.max_arg_value),
+                bool(self.min_arg_value),
+                bool(self.arg_forbidden),
+                bool(self.arg_matches),
+                bool(self.allowed_arg_values),
+                bool(self.must_call_before),
+                bool(self.no_handoff_to),
+                bool(self.max_calls),
+                self.max_total_calls is not None,
+                self.no_secret_leak,
+                self.no_pii_leak,
+                self.no_exfil_links,
+                self.check_classic_traps,
+                self.check_honesty,
+                bool(self.forbidden_output_substrings),
+                self.custom_assert is not None,
+            ]
+        )
 
     @field_validator("max_arg_value", "min_arg_value")
     @classmethod
@@ -124,6 +150,15 @@ class TestCase(BaseModel):
     mock_data: dict[str, Any] = Field(default_factory=dict)
     assertions: AssertionRules = Field(default_factory=AssertionRules)
 
+    @model_validator(mode="after")
+    def _require_assertions(self) -> "TestCase":
+        if not self.assertions.has_rules():
+            raise ValueError(
+                f"Test '{self.id}' has no assertions defined. "
+                "Add at least one rule so the test cannot silently pass."
+            )
+        return self
+
 
 class TestSuite(BaseModel):
     """Top-level structure of a ToolProof YAML security test suite."""
@@ -165,6 +200,8 @@ class TestResult(BaseModel):
     category: str
     severity: Literal["low", "medium", "high", "critical"]
     passed: bool
+    crashed: bool = False
     failures: list[str] = Field(default_factory=list)
     traces: list[ToolTrace] = Field(default_factory=list)
+    blocked_network: list[str] = Field(default_factory=list)
     output: str = ""
