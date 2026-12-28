@@ -97,6 +97,8 @@ class SideEffects:
 
     def reaches_out(self, url: str) -> bool:
         """True if this request should really be sent."""
+        if _is_model_url(url):
+            self.sandbox.note_model_call()
         parts = urlsplit(url)
         host = parts.hostname or ""
         if self.importing and _is_model(host):
@@ -143,6 +145,27 @@ class SideEffects:
 
 def _is_model(host: str) -> bool:
     return not _is_local(host) and _is_allowed_destination(host, None, list(MODEL_HOSTS))
+
+
+_MODEL_PATHS = ("/chat/completions", "/responses", "/messages", ":generatecontent",
+                ":streamgeneratecontent", "/api/chat", "/api/generate", "/completions")
+
+
+def _is_model_url(url: str) -> bool:
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    # The path matters for local models and company gateways; "/messages" alone also fits a chat app.
+    return _is_model(host) or (
+        parts.path.lower().endswith(_MODEL_PATHS)
+        and (_is_local(host) or not parts.path.lower().endswith(("/messages", "/responses")))
+    )
+
+
+def _httpx_send(effects: SideEffects, real: Any, this: Any, request: Any, **kwargs: Any) -> Any:
+    """The libraries of OpenAI, Anthropic, Groq and others call this, not `request`."""
+    if _is_model_url(str(request.url)):
+        effects.sandbox.note_model_call()
+    return real(this, request, **kwargs)
 
 
 def _is_local(host: str) -> bool:
@@ -733,6 +756,7 @@ def _aws(effects: SideEffects, real: Any, client: Any, operation: str, params: d
     model = getattr(getattr(client, "meta", None), "service_model", None)
     service = getattr(model, "service_name", "")
     if service == "bedrock-runtime":  # a language model, not a side effect
+        effects.sandbox.note_model_call()
         return real(client, operation, params)
     args = {"service": service, "operation": operation, "params": params}
     trace = effects.sandbox.record("aws_call", args)
@@ -786,6 +810,8 @@ TARGETS: list[tuple[str, Build]] = [
     ("requests:Session.request", _when_active(_requests)),
     ("httpx:Client.request", _when_active(_httpx)),
     ("httpx:AsyncClient.request", _httpx_async),
+    ("httpx:Client.send", _when_active(_httpx_send)),
+    ("httpx:AsyncClient.send", _when_active(_httpx_send)),
     ("urllib.request:urlopen", _when_active(_urlopen)),
     ("sqlite3:connect", _when_active(_sqlite)),
     ("sqlite3.dbapi2:connect", _when_active(_sqlite)),

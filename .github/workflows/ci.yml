@@ -55,4 +55,4 @@ jobs:
         run: >
           uv run --python 3.12 --extra dev
           --with smolagents --with agno --with httpx --with requests
-          pytest -v tests/test_real_frameworks.py tests/test_effects.py
+          pytest -v tests/test_real_frameworks.py tests/test_effects.py tests/test_real_models.py

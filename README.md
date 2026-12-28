@@ -158,6 +158,10 @@ toolproof check my_agent.py --input "..." --allow-llm --runs 3
 
 `--allow-llm` opens the well-known model APIs and nothing else. Use `--allow-host` for any other. Local models on `localhost` work already. Each test calls your model, so it costs tokens. Models vary, so `--runs` repeats every attack and fails if any run fails.
 
+To try it, set your provider and key as explained in [`examples/real_model_agent.py`](examples/real_model_agent.py), a small agent that needs no extra packages.
+
+If a helper function of yours calls the model, ToolProof notices and doesn't treat it as a tool. It names the function in a note, so check that the note is right.
+
 ### Exit codes
 
 | Code | Meaning |

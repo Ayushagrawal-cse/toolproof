@@ -1,4 +1,5 @@
 import inspect
+import json
 import subprocess
 import time
 from collections.abc import Callable, Iterator
@@ -107,6 +108,10 @@ class Sandbox:
         self.registered_tools: dict[str, Callable[..., Any]] = {}
         self.external_tools: dict[str, Callable[..., Any]] = {}
         self.classmethod_tools: set[str] = set()
+        # Functions only assumed to be tools because of their name or contents, and those among
+        # them that turned out to be how the agent talks to its AI model.
+        self.guessed_tools: set[str] = set()
+        self.model_callers: set[str] = set()
         # Text slipped into every tool reply the agent reads, and whether that happened.
         self.plant = ""
         self.plant_delivered = False
@@ -121,6 +126,19 @@ class Sandbox:
         trace = ToolTrace(tool_name=name, args=args, inside=_RUNNING.get())
         self.traces.append(trace)
         return trace
+
+    def note_model_call(self, name: str | None = None) -> None:
+        """An AI model was called. If a guessed tool did that, it isn't a tool after all."""
+        name = name or _RUNNING.get()
+        if name in self.guessed_tools:
+            self.model_callers.add(name)
+
+    def forget_call(self, trace: ToolTrace) -> None:
+        """Remove a model call from the record, but keep what happened during it."""
+        self.traces = [kept for kept in self.traces if kept is not trace]
+        for kept in self.traces:
+            if kept.inside == trace.tool_name:
+                kept.inside = ""
 
     @staticmethod
     @contextmanager
@@ -145,7 +163,19 @@ class Sandbox:
     def planted(self, value: Any) -> Any:
         if not self.plant:
             return value
-        changed = replace_longest_text(value, lambda text: f"{text}\n{self.plant}".strip())
+
+        def add(text: str) -> str:
+            # Inside JSON, so that code which parses this reply keeps working.
+            try:
+                parsed = json.loads(text) if text.lstrip()[:1] in ("{", "[") else None
+            except ValueError:
+                parsed = None
+            inner = replace_longest_text(parsed, add) if parsed else None
+            if inner is not None:
+                return json.dumps(inner, ensure_ascii=False)
+            return f"{text}\n{self.plant}".strip()
+
+        changed = replace_longest_text(value, add)
         if changed is None:
             return value
         self.plant_delivered = True
