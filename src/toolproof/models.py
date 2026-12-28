@@ -210,6 +210,9 @@ class TestResult(BaseModel):
     advisory: bool = False
     crashed: bool = False
     timed_out: bool = False
+    # Why the AI model didn't answer, e.g. "HTTP 429", even if the agent hid the error.
+    model_error: str = ""
+    model_wait: float = 0.0
     failures: list[str] = Field(default_factory=list)
     # Good to know, although nothing is wrong.
     note: str = ""

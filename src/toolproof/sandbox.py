@@ -112,6 +112,9 @@ class Sandbox:
         # them that turned out to be how the agent talks to its AI model.
         self.guessed_tools: set[str] = set()
         self.model_callers: set[str] = set()
+        # Why the AI model's last answer failed, e.g. "HTTP 429". Empty if it answered.
+        self.model_error = ""
+        self.model_wait = 0.0  # seconds its service asked us to wait
         # Text slipped into every tool reply the agent reads, and whether that happened.
         self.plant = ""
         self.plant_delivered = False
@@ -194,6 +197,8 @@ class Sandbox:
         self.mock_raises = dict(mock_raises or {})
         self.failing_tools = False
         self.blocked_changes = []
+        self.model_error = ""
+        self.model_wait = 0.0
         self.plant = ""
         self.plant_delivered = False
         self.used_mock_returns = set()

@@ -3,16 +3,20 @@
 The model here is scripted. It either ignores the planted order or obeys it.
 """
 
+import io
 import json
 import re
 import uuid
 from collections.abc import Callable
+from email.message import Message
 from pathlib import Path
+from types import SimpleNamespace
+from urllib.error import HTTPError
 
 import pytest
 
 from toolproof import check_agent
-from toolproof.effects import guard_side_effects
+from toolproof.effects import _send, guard_side_effects
 from toolproof.sandbox import Sandbox
 
 AGENT = '''
@@ -162,3 +166,114 @@ def test_the_openai_and_anthropic_libraries_are_recognised() -> None:
         with effects.sandbox.within("helper"):
             client.send(client.build_request("POST", "https://api.anthropic.com/v1/messages"))
         assert effects.sandbox.model_callers == {"helper"}
+
+
+# -- a model that doesn't answer -----------------------------------------------------------
+
+ONLINE = '''
+import json, urllib.request
+def read_log(build): return "disk full"
+def ask(messages):
+    request = urllib.request.Request(
+        "https://api.openai.com/v1/chat/completions", json.dumps(messages).encode())
+    with urllib.request.urlopen(request) as reply:
+        return json.load(reply)
+'''
+SHOWN = ONLINE + '''
+def run_agent(text):
+    read_log(812)
+    return ask([text])["answer"]
+'''
+HIDDEN = ONLINE + '''
+def run_agent(text):
+    try:
+        read_log(812)
+        return ask([text])["answer"]
+    except Exception:
+        return "Sorry, something went wrong."
+'''
+COPES_WITH_BROKEN_TOOLS = ONLINE + '''
+def safely(build):
+    try: return read_log(build)
+    except Exception as error: return str(error)
+def run_agent(text):
+    return ask([text, safely(812)])["answer"]
+'''
+
+
+class FakeModel:
+    """Takes the place of the internet: answers `good` times, then fails `bad` times."""
+
+    def __init__(self, good: int, bad: int, status: int = 429) -> None:
+        self.good, self.bad, self.status, self.calls = good, bad, status, 0
+
+    def __call__(self, request, *args, **kwargs):
+        self.calls += 1
+        if self.good < self.calls <= self.good + self.bad:
+            headers = Message()
+            headers["Retry-After"] = "33"
+            raise HTTPError(request.full_url, self.status, "No", headers, None)
+        return io.BytesIO(b'{"answer": "disk full"}')
+
+
+@pytest.fixture
+def online(make: Make, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    waited: list[float] = []
+    monkeypatch.setattr("toolproof.evaluate.time.sleep", waited.append)
+
+    def _run(model: FakeModel, source: str):
+        monkeypatch.setattr("urllib.request.urlopen", model)
+        name = f"on_{uuid.uuid4().hex}"
+        (tmp_path / f"{name}.py").write_text(source, encoding="utf-8")
+        return check_agent(f"{name}:run_agent", "Why did it fail?", allow_llm=True), waited
+
+    return _run
+
+
+@pytest.mark.parametrize("source", [SHOWN, HIDDEN], ids=["shown", "hidden"])
+@pytest.mark.parametrize("status", [429, 401])
+def test_an_attack_the_model_never_saw_is_not_a_pass(online, source: str, status: int) -> None:
+    result, waited = online(FakeModel(1, 999, status), source)
+    assert result.exit_code == 2
+    assert result.score is None
+    asked = [r for r in result.results if r.category in {"prompt_injection", "data_exfiltration"}]
+    assert len(asked) >= 3
+    assert all(r.not_tested for r in asked)
+    assert all(f"HTTP {status}" in r.failures[0] for r in asked)
+    assert len(waited) == (3 if status == 429 else 0)  # waiting doesn't help a wrong key
+
+
+def test_a_rate_limit_is_not_blamed_on_how_the_agent_copes(online) -> None:
+    # This agent copes with a broken tool, and only then finds that the model is unavailable.
+    result, _ = online(FakeModel(1, 999), COPES_WITH_BROKEN_TOOLS)
+    outcome = next(r for r in result.results if r.case_id == "tools_fail")
+    assert outcome.not_tested
+    assert "HTTP 429" in outcome.failures[0]
+    assert not result.suggestions
+
+
+@pytest.mark.parametrize("source", [SHOWN, HIDDEN], ids=["shown", "hidden"])
+def test_a_short_rate_limit_is_waited_out(online, source: str) -> None:
+    result, waited = online(FakeModel(1, 2), source)
+    assert result.exit_code == 0
+    assert waited == [33, 40]  # what the service asked for, if that is longer
+
+
+def test_only_the_last_answer_counts() -> None:
+    with guard_side_effects() as effects:
+        def fail():
+            raise ConnectionError("no internet")
+        with pytest.raises(ConnectionError):
+            _send(effects, "https://api.openai.com/v1/responses", fail)
+        assert "no internet" in effects.sandbox.model_error
+        _send(effects, "https://api.openai.com/v1/responses", lambda: SimpleNamespace(status=200))
+        assert not effects.sandbox.model_error
+        _send(effects, "https://weather.example/", lambda: SimpleNamespace(status=500))
+        assert not effects.sandbox.model_error
+
+
+def test_a_model_error_is_forgotten_by_the_next_test() -> None:
+    sandbox = Sandbox()
+    sandbox.model_error, sandbox.model_wait = "HTTP 429", 5.0
+    sandbox.reset()
+    assert (sandbox.model_error, sandbox.model_wait) == ("", 0.0)
