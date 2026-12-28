@@ -441,8 +441,12 @@ def watch_functions(
                 if ours(item):
                     value[key] = record(key if isinstance(key, str) else item.__name__, item)
                     sandbox.undo.append(partial(operator.setitem, value, key, item))
-        elif ours(value) and name != entry and name not in sandbox.registered_tools:
-            if split_words(name) & _READS or is_risky(name):
-                setattr(module, name, record(name, value))
-                sandbox.undo.append(partial(setattr, module, name, value))
+        elif (
+            ours(value)
+            and name != entry
+            and name not in sandbox.registered_tools
+            and (split_words(name) & _READS or is_risky(name))
+        ):
+            setattr(module, name, record(name, value))
+            sandbox.undo.append(partial(setattr, module, name, value))
     return found
