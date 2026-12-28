@@ -1,4 +1,4 @@
-﻿import inspect
+import inspect
 import time
 from collections.abc import Callable
 from functools import wraps

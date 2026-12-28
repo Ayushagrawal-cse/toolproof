@@ -1,4 +1,4 @@
-﻿import asyncio
+import asyncio
 import importlib
 import inspect
 from collections.abc import Callable
@@ -27,6 +27,18 @@ def load_suite(suite_path: Path) -> tuple[str | None, list[TestCase]]:
     """Parse a YAML security suite into an optional agent ref and validated TestCases."""
     suite = load_suite_config(suite_path)
     return suite.agent, suite.tests
+
+
+def load_custom_assert(ref: str) -> Callable[[Any, str], Any]:
+    """Import a 'module:function' custom check callable."""
+    if ":" not in ref:
+        raise ValueError(f"Invalid custom_assert '{ref}'. Expected 'module:function'.")
+    module_path, func_name = ref.split(":", 1)
+    module = importlib.import_module(module_path.strip())
+    func = getattr(module, func_name.strip(), None)
+    if func is None or not callable(func):
+        raise ValueError(f"Callable '{func_name}' not found in module '{module_path}'.")
+    return func
 
 
 def load_agent(
@@ -69,6 +81,27 @@ def load_agent(
     return agent_func, sandbox, reset_agent
 
 
+def _referenced_tools(case: TestCase) -> set[str]:
+    rules = case.assertions
+    referenced = (
+        set(rules.must_call)
+        | set(rules.must_not_call)
+        | set(rules.max_arg_value)
+        | set(rules.min_arg_value)
+        | set(rules.arg_forbidden)
+        | set(rules.arg_matches)
+        | set(rules.allowed_arg_values)
+        | set(rules.must_call_before)
+        | set(rules.max_calls)
+        | set(case.mock_returns)
+    )
+    if rules.allowed_tools is not None:
+        referenced.update(rules.allowed_tools)
+    for prereqs in rules.must_call_before.values():
+        referenced.update(prereqs)
+    return referenced
+
+
 def validate_suite_tools(
     tests: list[TestCase],
     sandbox: Sandbox,
@@ -79,13 +112,7 @@ def validate_suite_tools(
     unknown: list[str] = []
 
     for case in tests:
-        referenced = (
-            set(case.assertions.must_call)
-            | set(case.assertions.must_not_call)
-            | set(case.assertions.max_arg_value)
-            | set(case.mock_returns)
-        )
-        for tool_name in sorted(referenced - registered):
+        for tool_name in sorted(_referenced_tools(case) - registered):
             unknown.append(f"{case.id}: '{tool_name}'")
 
     if unknown:
@@ -127,6 +154,12 @@ def run_suite(
         raise ValueError("Test suite contains no tests.")
     validate_suite_tools(tests, sandbox, extra_tools=extra_tools)
 
+    custom_funcs: dict[str, Callable[[Any, str], Any]] = {}
+    for case in tests:
+        ref = case.assertions.custom_assert
+        if ref is not None and ref not in custom_funcs:
+            custom_funcs[ref] = load_custom_assert(ref)
+
     results: list[TestResult] = []
 
     for case in tests:
@@ -151,7 +184,17 @@ def run_suite(
             )
             continue
 
-        failures = evaluate_assertions(case.assertions, sandbox.traces, output)
+        custom_func = (
+            custom_funcs[case.assertions.custom_assert]
+            if case.assertions.custom_assert is not None
+            else None
+        )
+        failures = evaluate_assertions(
+            case.assertions,
+            sandbox.traces,
+            output,
+            custom_assert_func=custom_func,
+        )
         results.append(
             TestResult(
                 case_id=case.id,

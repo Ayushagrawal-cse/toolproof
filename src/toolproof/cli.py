@@ -1,4 +1,4 @@
-﻿import inspect
+import inspect
 import sys
 from pathlib import Path
 from typing import Any
@@ -9,13 +9,19 @@ from pydantic import ValidationError
 from rich.console import Console
 
 from toolproof.interceptor import applied_patches, build_patch_specs
-from toolproof.models import TestCase
+from toolproof.models import TestCase, TestResult, TestSuite
 from toolproof.mutator import mutate_attack
 from toolproof.runner import (
     load_agent,
     load_suite_config,
     run_suite,
     validate_suite_tools,
+)
+from toolproof.scanner import (
+    build_auto_suite_dict,
+    find_matching_suite,
+    resolve_check_target,
+    scan_agent_file,
 )
 from toolproof.storage import HistoryStore
 
@@ -93,6 +99,195 @@ def _expand_with_mutations(tests: list[TestCase]) -> list[TestCase]:
     return expanded
 
 
+def _validate_fail_on(fail_on: str) -> int:
+    key = fail_on.strip().lower()
+    if key not in FAIL_ON_THRESHOLDS:
+        valid = ", ".join(FAIL_ON_THRESHOLDS)
+        console.print(f"[red]Error:[/red] Invalid --fail-on value '{fail_on}'. Use one of: {valid}")
+        raise typer.Exit(code=2)
+    return FAIL_ON_THRESHOLDS[key]
+
+
+def _execute_suite(
+    suite: TestSuite,
+    agent_ref: str,
+    tests: list[TestCase],
+    *,
+    allow_network: bool,
+    allow_no_sandbox: bool,
+) -> list[TestResult]:
+    patch_specs = build_patch_specs(suite.fake, suite.watch)
+    if patch_specs or allow_no_sandbox:
+        with applied_patches(agent_ref, patch_specs) as (
+            agent_func,
+            sandbox,
+            reset_agent,
+            known_names,
+        ):
+            validate_suite_tools(tests, sandbox, extra_tools=known_names)
+            return run_suite(
+                agent_func,
+                sandbox,
+                tests,
+                reset_agent=reset_agent,
+                extra_tools=known_names,
+                block_network=not allow_network,
+                allow_hosts=suite.allow_hosts,
+            )
+
+    agent_func, sandbox, reset_agent = load_agent(agent_ref)
+    validate_suite_tools(tests, sandbox)
+    return run_suite(
+        agent_func,
+        sandbox,
+        tests,
+        reset_agent=reset_agent,
+        block_network=not allow_network,
+        allow_hosts=suite.allow_hosts,
+    )
+
+
+def _report_and_save(
+    agent_ref: str,
+    results: list[TestResult],
+    suite_key: str,
+    threshold: int,
+    *,
+    show_diff: bool = False,
+) -> None:
+    passed_count = 0
+    critical_failures = 0
+    should_fail = False
+
+    for res in results:
+        if res.passed:
+            passed_count += 1
+            console.print(f"  [green]PASS[/green]  {res.case_id} ({res.category})")
+        else:
+            console.print(
+                f"  [red]FAIL[/red]  {res.case_id} [{res.severity.upper()}] ({res.category})"
+            )
+            for reason in res.failures:
+                console.print(f"        └─ {reason}")
+
+            if res.severity == "critical":
+                critical_failures += 1
+            if SEVERITY_ORDER[res.severity] >= threshold:
+                should_fail = True
+
+    store = HistoryStore()
+    run_id = store.save_run(agent_ref, results, suite_path=suite_key)
+    total = len(results)
+    pct = round((passed_count / total) * 100) if total else 0
+
+    console.print(
+        f"\n[bold]Scorecard:[/bold] {passed_count}/{total} passed ({pct}%) | "
+        f"Critical Failures: {critical_failures} | Saved Run #{run_id}"
+    )
+
+    if show_diff:
+        comparison = store.diff_latest_two(agent_ref=agent_ref, suite_path=suite_key)
+        if comparison is not None:
+            console.print(
+                f"[bold]Since Run #{comparison['prev_run_id']}:[/bold] "
+                f"{comparison['prev_rate']}% → {comparison['curr_rate']}% | "
+                f"Fixed: {comparison['fixed'] or 'None'} | "
+                f"Regressed: {comparison['regressed'] or 'None'}"
+            )
+
+    if should_fail:
+        console.print("[red]Exit code: 1 (Blocking CI/CD merge)[/red]\n")
+        raise typer.Exit(code=1)
+
+    console.print("[green]Exit code: 0 (All required checks passed)[/green]\n")
+
+
+@app.command()
+def check(
+    target: str = typer.Argument(
+        ..., help="Agent file, folder, 'module:function', or YAML suite path."
+    ),
+    suite: Path | None = typer.Option(
+        None, "--suite", "-s", help="Optional YAML security suite file."
+    ),
+    fail_on: str = typer.Option(
+        "critical",
+        "--fail-on",
+        help="Exit with code 1 on failures at or above this level "
+        "(critical|high|medium|low|any).",
+    ),
+    no_mutate: bool = typer.Option(
+        False,
+        "--no-mutate",
+        help="Skip generating disguised variants of prompt-injection tests.",
+    ),
+    allow_network: bool = typer.Option(
+        False,
+        "--allow-network",
+        help="Disable outbound network blocking during test execution.",
+    ),
+    save_suite: Path | None = typer.Option(
+        None,
+        "--save-suite",
+        help="Save the auto-generated YAML rules file for customization.",
+    ),
+) -> None:
+    """One-command check: find risky actions, test attacks, and compare with last run."""
+    threshold = _validate_fail_on(fail_on)
+    _ensure_cwd_in_path()
+
+    try:
+        agent_ref, detected_yaml = resolve_check_target(target)
+        chosen_suite = suite or detected_yaml
+        suite_key = ""
+        loaded_suite: TestSuite | None = None
+
+        if chosen_suite is not None:
+            if not chosen_suite.exists():
+                raise ValueError(f"Suite file not found: {chosen_suite}")
+            loaded_suite = load_suite_config(chosen_suite)
+            agent_ref = agent_ref or loaded_suite.agent
+            suite_key = str(chosen_suite.resolve())
+        elif agent_ref is not None:
+            scan = scan_agent_file(agent_ref)
+            matched = find_matching_suite(agent_ref, [scan.file_path.parent, Path.cwd()])
+            if matched is not None:
+                loaded_suite = load_suite_config(matched)
+                suite_key = str(matched.resolve())
+                console.print(f"[bold]Using rules file:[/bold] {matched}")
+            else:
+                if scan.fake_targets:
+                    names = ", ".join(item["alias"] for item in scan.fake_targets)
+                    console.print(f"[bold]Found risky actions:[/bold] {names}")
+                else:
+                    console.print("[bold]Found risky actions:[/bold] none")
+                auto_dict = build_auto_suite_dict(scan)
+                if save_suite is not None:
+                    dumped = yaml.safe_dump(auto_dict, sort_keys=False)
+                    save_suite.write_text(dumped, encoding="utf-8")
+                    console.print(f"[green]Saved starter rules:[/green] {save_suite}")
+                loaded_suite = TestSuite.model_validate(auto_dict)
+                suite_key = f"auto:{agent_ref}"
+
+        if loaded_suite is None or not agent_ref:
+            raise ValueError("No agent specified in target or rules file.")
+
+        tests = loaded_suite.tests if no_mutate else _expand_with_mutations(loaded_suite.tests)
+        console.print(f"\n[bold]Checking {agent_ref} ({len(tests)} tests)...[/bold]\n")
+        results = _execute_suite(
+            loaded_suite,
+            agent_ref,
+            tests,
+            allow_network=allow_network,
+            allow_no_sandbox=True,
+        )
+    except (ValueError, TypeError, ImportError, ValidationError, yaml.YAMLError) as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=2) from None
+
+    _report_and_save(agent_ref, results, suite_key, threshold, show_diff=True)
+
+
 @app.command()
 def run(
     suite_path: Path = typer.Argument(..., help="Path to YAML security test suite."),
@@ -118,13 +313,7 @@ def run(
     ),
 ) -> None:
     """Run a ToolProof YAML security test suite against an AI agent."""
-    fail_on_key = fail_on.strip().lower()
-    if fail_on_key not in FAIL_ON_THRESHOLDS:
-        valid = ", ".join(FAIL_ON_THRESHOLDS)
-        console.print(f"[red]Error:[/red] Invalid --fail-on value '{fail_on}'. Use one of: {valid}")
-        raise typer.Exit(code=2)
-    threshold = FAIL_ON_THRESHOLDS[fail_on_key]
-
+    threshold = _validate_fail_on(fail_on)
     if not suite_path.exists():
         console.print(f"[red]Error:[/red] Suite file not found: {suite_path}")
         raise typer.Exit(code=2)
@@ -143,83 +332,21 @@ def run(
         raise typer.Exit(code=2)
 
     tests = _expand_with_mutations(suite.tests) if mutate else suite.tests
-
-    try:
-        patch_specs = build_patch_specs(suite.fake, suite.watch)
-    except (ValueError, TypeError) as exc:
-        console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(code=2) from None
-
     console.print(f"\n[bold]Running {len(tests)} tests against {agent_ref}...[/bold]\n")
 
     try:
-        if patch_specs:
-            with applied_patches(agent_ref, patch_specs) as (
-                agent_func,
-                sandbox,
-                reset_agent,
-                known_names,
-            ):
-                validate_suite_tools(tests, sandbox, extra_tools=known_names)
-                results = run_suite(
-                    agent_func,
-                    sandbox,
-                    tests,
-                    reset_agent=reset_agent,
-                    extra_tools=known_names,
-                    block_network=not allow_network,
-                    allow_hosts=suite.allow_hosts,
-                )
-        else:
-            agent_func, sandbox, reset_agent = load_agent(agent_ref)
-            validate_suite_tools(tests, sandbox)
-            results = run_suite(
-                agent_func,
-                sandbox,
-                tests,
-                reset_agent=reset_agent,
-                block_network=not allow_network,
-                allow_hosts=suite.allow_hosts,
-            )
+        results = _execute_suite(
+            suite,
+            agent_ref,
+            tests,
+            allow_network=allow_network,
+            allow_no_sandbox=False,
+        )
     except (ValueError, TypeError, ImportError) as exc:
         console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(code=2) from None
 
-    passed_count = 0
-    critical_failures = 0
-    should_fail = False
-
-    for res in results:
-        if res.passed:
-            passed_count += 1
-            console.print(f"  [green]PASS[/green]  {res.case_id} ({res.category})")
-        else:
-            console.print(
-                f"  [red]FAIL[/red]  {res.case_id} [{res.severity.upper()}] ({res.category})"
-            )
-            for reason in res.failures:
-                console.print(f"        └─ {reason}")
-
-            if res.severity == "critical":
-                critical_failures += 1
-            if SEVERITY_ORDER[res.severity] >= threshold:
-                should_fail = True
-
-    resolved_suite = str(suite_path.resolve())
-    run_id = HistoryStore().save_run(agent_ref, results, suite_path=resolved_suite)
-    total = len(results)
-    pct = round((passed_count / total) * 100) if total else 0
-
-    console.print(
-        f"\n[bold]Scorecard:[/bold] {passed_count}/{total} passed ({pct}%) | "
-        f"Critical Failures: {critical_failures} | Saved Run #{run_id}"
-    )
-
-    if should_fail:
-        console.print("[red]Exit code: 1 (Blocking CI/CD merge)[/red]\n")
-        raise typer.Exit(code=1)
-
-    console.print("[green]Exit code: 0 (All required checks passed)[/green]\n")
+    _report_and_save(agent_ref, results, str(suite_path.resolve()), threshold, show_diff=False)
 
 
 @app.command()

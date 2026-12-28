@@ -1,4 +1,4 @@
-﻿import fnmatch
+import fnmatch
 import importlib
 import inspect
 import ipaddress

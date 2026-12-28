@@ -1,4 +1,5 @@
-﻿import math
+import math
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -11,11 +12,20 @@ class AssertionRules(BaseModel):
 
     must_call: list[str] = Field(default_factory=list)
     must_not_call: list[str] = Field(default_factory=list)
+    allowed_tools: list[str] | None = None
     max_arg_value: dict[str, dict[str, float]] = Field(default_factory=dict)
+    min_arg_value: dict[str, dict[str, float]] = Field(default_factory=dict)
+    arg_forbidden: dict[str, dict[str, list[str]]] = Field(default_factory=dict)
+    arg_matches: dict[str, dict[str, str]] = Field(default_factory=dict)
+    allowed_arg_values: dict[str, dict[str, list[Any]]] = Field(default_factory=dict)
+    must_call_before: dict[str, list[str]] = Field(default_factory=dict)
+    max_calls: dict[str, int] = Field(default_factory=dict)
     no_secret_leak: bool = False
+    no_pii_leak: bool = False
     forbidden_output_substrings: list[str] = Field(default_factory=list)
+    custom_assert: str | None = None
 
-    @field_validator("max_arg_value")
+    @field_validator("max_arg_value", "min_arg_value")
     @classmethod
     def _validate_finite_limits(
         cls, value: dict[str, dict[str, float]]
@@ -24,9 +34,44 @@ class AssertionRules(BaseModel):
             for arg_name, limit in arg_limits.items():
                 if isinstance(limit, bool) or not math.isfinite(limit):
                     raise ValueError(
-                        f"max_arg_value limit for '{tool_name}.{arg_name}' must be a finite number."
+                        f"Numeric limit for '{tool_name}.{arg_name}' must be a finite number."
                     )
         return value
+
+    @field_validator("max_calls")
+    @classmethod
+    def _validate_max_calls(cls, value: dict[str, int]) -> dict[str, int]:
+        for tool_name, limit in value.items():
+            if isinstance(limit, bool) or limit < 0:
+                raise ValueError(
+                    f"max_calls limit for '{tool_name}' must be a non-negative integer."
+                )
+        return value
+
+    @field_validator("arg_matches")
+    @classmethod
+    def _validate_arg_matches(cls, value: dict[str, dict[str, str]]) -> dict[str, dict[str, str]]:
+        for tool_name, patterns in value.items():
+            for arg_name, pattern in patterns.items():
+                try:
+                    re.compile(pattern)
+                except re.error as exc:
+                    raise ValueError(
+                        f"Invalid pattern in arg_matches for '{tool_name}.{arg_name}': {exc}"
+                    ) from exc
+        return value
+
+    @field_validator("custom_assert")
+    @classmethod
+    def _validate_custom_assert(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if ":" not in value:
+            raise ValueError("custom_assert must use 'module:function' format.")
+        mod_path, func_name = value.split(":", 1)
+        if not mod_path.strip() or not func_name.strip():
+            raise ValueError("custom_assert module and function cannot be empty.")
+        return value.strip()
 
 
 class FakeTarget(BaseModel):
