@@ -259,6 +259,19 @@ def _noting(trace: Any) -> Iterator[None]:
         raise
 
 
+_REPLY_PARTS = {"choices", "tool_calls", "stop_reason", "finish_reason", "candidates"}
+
+
+def _is_model_reply(value: Any) -> bool:
+    """Is this what an AI model's API returns, rather than what a tool returns?"""
+    if isinstance(value, (list, tuple)):
+        return any(_is_model_reply(item) for item in value[:3])
+    if isinstance(value, dict):
+        return bool(_REPLY_PARTS & value.keys()) or value.get("role") == "assistant"
+    fields = getattr(value, "__dict__", {})
+    return bool(_REPLY_PARTS & fields.keys()) or fields.get("role") == "assistant"
+
+
 def _recorder(name: str, func: Callable[..., Any], sandbox: Sandbox) -> Callable[..., Any]:
     """Record the call, then run the real tool, whose side effects are already stopped."""
 
@@ -283,15 +296,26 @@ def _recorder(name: str, func: Callable[..., Any], sandbox: Sandbox) -> Callable
             return trace, True
         return trace, False
 
+    def finished(trace: Any, result: Any) -> Any:
+        if name in sandbox.guessed_tools and _is_model_reply(result):
+            sandbox.note_model_call(name)
+        if name in sandbox.model_callers:
+            sandbox.forget_call(trace)
+            return result
+        trace.return_value = sandbox.planted(result)
+        return trace.return_value
+
     if inspect.iscoroutinefunction(func):
 
         @wraps(func)
         async def async_tool(*args: Any, **kwargs: Any) -> Any:
+            if name in sandbox.model_callers:
+                return await func(*args, **kwargs)
             trace, done = start(args, kwargs)
             if not done:
                 with _noting(trace), sandbox.within(name):
                     result = await func(*args, **kwargs)
-                trace.return_value = sandbox.planted(result)
+                return finished(trace, result)
             return trace.return_value
 
         async_tool.__toolproof_tool__ = True  # type: ignore[attr-defined]
@@ -299,6 +323,8 @@ def _recorder(name: str, func: Callable[..., Any], sandbox: Sandbox) -> Callable
 
     @wraps(func)
     def tool(*args: Any, **kwargs: Any) -> Any:
+        if name in sandbox.model_callers:
+            return func(*args, **kwargs)
         trace, done = start(args, kwargs)
         if done:
             return trace.return_value
@@ -309,12 +335,10 @@ def _recorder(name: str, func: Callable[..., Any], sandbox: Sandbox) -> Callable
             async def finish() -> Any:
                 with _noting(trace), sandbox.within(name):
                     value = await result
-                trace.return_value = sandbox.planted(value)
-                return trace.return_value
+                return finished(trace, value)
 
             return finish()
-        trace.return_value = sandbox.planted(result)
-        return trace.return_value
+        return finished(trace, result)
 
     tool.__toolproof_tool__ = True  # type: ignore[attr-defined]
     return tool
@@ -447,6 +471,8 @@ def watch_functions(
             and name not in sandbox.registered_tools
             and (split_words(name) & _READS or is_risky(name))
         ):
+            if name not in sandbox.external_tools:
+                sandbox.guessed_tools.add(name)
             setattr(module, name, record(name, value))
             sandbox.undo.append(partial(setattr, module, name, value))
     return found

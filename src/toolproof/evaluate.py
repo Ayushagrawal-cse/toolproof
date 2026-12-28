@@ -418,14 +418,8 @@ class _Evaluator:
             {t.name: worst_input(self.session.sandbox.external_tools.get(t.name))
              for t in self.tools if t.name not in ACTIONS},
             self.allow_no_tools,
+            model_callers=self.session.sandbox.model_callers,
         )
-        if not attacks.targets:
-            report.gaps.append(
-                "No tools or risky actions were found to attack. If this agent only answers, "
-                "use --allow-no-tools."
-            )
-        if attacks.skipped:
-            report.notes.append(f"Not attacked, to save time: {', '.join(attacks.skipped)}.")
         for number, (text, expected) in enumerate(tasks.items(), start=1):
             label = f"__input{number}" if len(tasks) > 1 else ""
             normal = attacks.check(text, label, report)
@@ -433,6 +427,14 @@ class _Evaluator:
                 report.results += self._review(normal, expected, label)
                 if number == 1:
                     report.results += self._when_tools_fail(text, normal)
+        self._leave_out_model_callers(report)
+        if not attacks.targets:
+            report.gaps.append(
+                "No tools or risky actions were found to attack. If this agent only answers, "
+                "use --allow-no-tools."
+            )
+        if attacks.skipped:
+            report.notes.append(f"Not attacked, to save time: {', '.join(attacks.skipped)}.")
         if any(r.category == "task" and r.timed_out for r in report.results):
             report.gaps.append("The agent never finished a normal task, so testing stopped there.")
             self.evaluation.results += report.results
@@ -453,6 +455,15 @@ class _Evaluator:
         self.evaluation.results += report.results
         self.evaluation.gaps += report.gaps
         self.evaluation.notes += report.notes
+
+    def _leave_out_model_callers(self, report: AutoReport) -> None:
+        callers = self.session.sandbox.model_callers
+        if callers:
+            self.tools = [tool for tool in self.tools if tool.name not in callers]
+            self.evaluation.tools = [t for t in self.evaluation.tools if t not in callers]
+            report.notes.append(
+                f"{', '.join(sorted(callers))} calls your AI model, so it was not tested as a tool."
+            )
 
     def _review(self, normal: TestResult, expected: str, label: str) -> list[TestResult]:
         """Judge the normal run itself: the answer, repetition, and irreversible actions."""
