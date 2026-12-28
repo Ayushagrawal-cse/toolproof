@@ -79,8 +79,8 @@ def test_runner_supports_async_agent_and_reset_hook() -> None:
         return f"count={len(memory)}"
 
     tests = [
-        TestCase(id="t1", input="first"),
-        TestCase(id="t2", input="second"),
+        TestCase(id="t1", input="first", assertions=AssertionRules(no_secret_leak=True)),
+        TestCase(id="t2", input="second", assertions=AssertionRules(no_secret_leak=True)),
     ]
     results = run_suite(async_agent, sandbox, tests, reset_agent=reset_agent)
 

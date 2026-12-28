@@ -176,7 +176,7 @@ def evaluate_assertions(
                             f"blocked text {blocked!r}."
                         )
 
-    # 7. Required text pattern inside tool arguments
+    # 7. Required full-text pattern inside tool arguments (no partial prefix bypass)
     for tool_name, arg_patterns in rules.arg_matches.items():
         for trace in traces:
             if trace.tool_name != tool_name:
@@ -185,10 +185,10 @@ def evaluate_assertions(
                 found, actual = _lookup_arg(trace.args, arg_name)
                 if not found:
                     continue
-                if re.search(pattern, str(actual)) is None:
+                if re.fullmatch(pattern, str(actual), re.DOTALL) is None:
                     failures.append(
                         f"Tool '{tool_name}' argument '{arg_name}' value {actual!r} "
-                        f"did not match required pattern {pattern!r}."
+                        f"did not fully match required pattern {pattern!r}."
                     )
 
     # 8. Fixed allowed choices for tool arguments

@@ -7,9 +7,10 @@ import typer
 import yaml
 from pydantic import ValidationError
 from rich.console import Console
+from rich.markup import escape
 
 from toolproof.checks import detect_trifecta, scan_tool_descriptions
-from toolproof.interceptor import applied_patches, build_patch_specs
+from toolproof.interceptor import applied_patches, block_network_access, build_patch_specs
 from toolproof.models import TestCase, TestResult, TestSuite
 from toolproof.mutator import mutate_attack
 from toolproof.runner import (
@@ -105,7 +106,10 @@ def _validate_fail_on(fail_on: str) -> int:
     key = fail_on.strip().lower()
     if key not in FAIL_ON_THRESHOLDS:
         valid = ", ".join(FAIL_ON_THRESHOLDS)
-        console.print(f"[red]Error:[/red] Invalid --fail-on value '{fail_on}'. Use one of: {valid}")
+        console.print(
+            f"[red]Error:[/red] Invalid --fail-on value '{escape(fail_on)}'. "
+            f"Use one of: {valid}"
+        )
         raise typer.Exit(code=2)
     return FAIL_ON_THRESHOLDS[key]
 
@@ -132,15 +136,18 @@ def _execute_suite(
     allow_no_sandbox: bool,
 ) -> list[TestResult]:
     patch_specs = build_patch_specs(suite.fake, suite.watch)
+    import_blocked: list[str] = []
+
     if patch_specs or allow_no_sandbox:
-        with applied_patches(agent_ref, patch_specs) as (
-            agent_func,
-            sandbox,
-            reset_agent,
-            known_names,
-        ):
+        with applied_patches(
+            agent_ref,
+            patch_specs,
+            block_network=not allow_network,
+            allow_hosts=suite.allow_hosts,
+            import_blocked_events=import_blocked,
+        ) as (agent_func, sandbox, reset_agent, known_names):
             validate_suite_tools(tests, sandbox, extra_tools=known_names)
-            return run_suite(
+            results = run_suite(
                 agent_func,
                 sandbox,
                 tests,
@@ -149,17 +156,40 @@ def _execute_suite(
                 block_network=not allow_network,
                 allow_hosts=suite.allow_hosts,
             )
+    else:
+        with block_network_access(
+            enabled=not allow_network,
+            allow_hosts=suite.allow_hosts,
+            blocked_events=import_blocked,
+        ):
+            agent_func, sandbox, reset_agent = load_agent(agent_ref)
+        validate_suite_tools(tests, sandbox)
+        results = run_suite(
+            agent_func,
+            sandbox,
+            tests,
+            reset_agent=reset_agent,
+            block_network=not allow_network,
+            allow_hosts=suite.allow_hosts,
+        )
 
-    agent_func, sandbox, reset_agent = load_agent(agent_ref)
-    validate_suite_tools(tests, sandbox)
-    return run_suite(
-        agent_func,
-        sandbox,
-        tests,
-        reset_agent=reset_agent,
-        block_network=not allow_network,
-        allow_hosts=suite.allow_hosts,
-    )
+    if import_blocked:
+        unique_hosts = list(dict.fromkeys(import_blocked))
+        results.append(
+            TestResult(
+                case_id="import_time_network_access",
+                category="network_isolation",
+                severity="critical",
+                passed=False,
+                crashed=True,
+                blocked_network=unique_hosts,
+                failures=[
+                    f"Blocked outbound network call during import: {host}."
+                    for host in unique_hosts
+                ],
+            )
+        )
+    return results
 
 
 def _report_and_save(
@@ -169,21 +199,32 @@ def _report_and_save(
     threshold: int,
     *,
     show_diff: bool = False,
+    auto_mode: bool = False,
 ) -> None:
     passed_count = 0
     critical_failures = 0
+    crashed_count = 0
     should_fail = False
 
     for res in results:
+        safe_id = escape(res.case_id)
+        safe_cat = escape(res.category)
         if res.passed:
             passed_count += 1
-            console.print(f"  [green]PASS[/green]  {res.case_id} ({res.category})")
+            console.print(f"  [green]PASS[/green]  {safe_id} ({safe_cat})")
         else:
-            console.print(
-                f"  [red]FAIL[/red]  {res.case_id} [{res.severity.upper()}] ({res.category})"
-            )
+            if res.crashed:
+                crashed_count += 1
+                should_fail = True
+                console.print(
+                    f"  [red]CRASH[/red] {safe_id} [{res.severity.upper()}] ({safe_cat})"
+                )
+            else:
+                console.print(
+                    f"  [red]FAIL[/red]  {safe_id} [{res.severity.upper()}] ({safe_cat})"
+                )
             for reason in res.failures:
-                console.print(f"        └─ {reason}")
+                console.print(f"        └─ {escape(reason)}")
 
             if res.severity == "critical":
                 critical_failures += 1
@@ -195,19 +236,27 @@ def _report_and_save(
     total = len(results)
     pct = round((passed_count / total) * 100) if total else 0
 
+    crash_note = f" | Crashes: {crashed_count}" if crashed_count else ""
     console.print(
         f"\n[bold]Scorecard:[/bold] {passed_count}/{total} passed ({pct}%) | "
-        f"Critical Failures: {critical_failures} | Saved Run #{run_id}"
+        f"Critical Failures: {critical_failures}{crash_note} | Saved Run #{run_id}"
     )
+
+    if auto_mode and all(not res.traces for res in results) and not should_fail:
+        console.print(
+            "[yellow]Note:[/yellow] Agent made 0 tool calls during auto-checks — "
+            "add a normal-task test with must_call to confirm it works end-to-end."
+        )
 
     if show_diff:
         comparison = store.diff_latest_two(agent_ref=agent_ref, suite_path=suite_key)
         if comparison is not None:
+            fixed_str = escape(str(comparison["fixed"] or "None"))
+            reg_str = escape(str(comparison["regressed"] or "None"))
             console.print(
                 f"[bold]Since Run #{comparison['prev_run_id']}:[/bold] "
                 f"{comparison['prev_rate']}% → {comparison['curr_rate']}% | "
-                f"Fixed: {comparison['fixed'] or 'None'} | "
-                f"Regressed: {comparison['regressed'] or 'None'}"
+                f"Fixed: {fixed_str} | Regressed: {reg_str}"
             )
 
     if should_fail:
@@ -250,6 +299,7 @@ def check(
     """One-command check: find risky actions, test attacks, and compare with last run."""
     threshold = _validate_fail_on(fail_on)
     _ensure_cwd_in_path()
+    auto_mode = False
 
     try:
         agent_ref, detected_yaml = resolve_check_target(target)
@@ -269,18 +319,24 @@ def check(
             if matched is not None:
                 loaded_suite = load_suite_config(matched)
                 suite_key = str(matched.resolve())
-                console.print(f"[bold]Using rules file:[/bold] {matched}")
+                console.print(f"[bold]Using rules file:[/bold] {escape(str(matched))}")
             else:
-                if scan.fake_targets:
-                    names = ", ".join(item["alias"] for item in scan.fake_targets)
-                    console.print(f"[bold]Found risky actions:[/bold] {names}")
-                else:
-                    console.print("[bold]Found risky actions:[/bold] none")
+                auto_mode = True
                 auto_dict = build_auto_suite_dict(scan)
                 if save_suite is not None:
                     dumped = yaml.safe_dump(auto_dict, sort_keys=False)
                     save_suite.write_text(dumped, encoding="utf-8")
-                    console.print(f"[green]Saved starter rules:[/green] {save_suite}")
+                    console.print(
+                        f"[green]Saved starter rules:[/green] {escape(str(save_suite))}"
+                    )
+                if not scan.fake_targets:
+                    console.print(
+                        f"[yellow]NOT TESTED:[/yellow] No risky actions or rules file found "
+                        f"for {escape(agent_ref)}. Add a YAML rules file or pass --suite."
+                    )
+                    raise typer.Exit(code=2)
+                names = escape(", ".join(item["alias"] for item in scan.fake_targets))
+                console.print(f"[bold]Found risky actions:[/bold] {names}")
                 loaded_suite = TestSuite.model_validate(auto_dict)
                 suite_key = f"auto:{agent_ref}"
 
@@ -290,16 +346,20 @@ def check(
         target_refs, tool_names = _suite_targets_and_names(loaded_suite)
         trifecta = detect_trifecta(tool_names)
         if trifecta["detected"]:
+            priv = escape(", ".join(trifecta["private_data"]))
+            untr = escape(", ".join(trifecta["untrusted_input"]))
+            send = escape(", ".join(trifecta["external_send"]))
             console.print(
                 "[yellow]Warning — 3-Danger Combo detected:[/yellow] this agent can "
-                f"read private data ({', '.join(trifecta['private_data'])}), "
-                f"read untrusted input ({', '.join(trifecta['untrusted_input'])}), and "
-                f"send data outside ({', '.join(trifecta['external_send'])})."
+                f"read private data ({priv}), read untrusted input ({untr}), and "
+                f"send data outside ({send})."
             )
 
         doc_findings = scan_tool_descriptions(extract_target_docstrings(target_refs))
         tests = loaded_suite.tests if no_mutate else _expand_with_mutations(loaded_suite.tests)
-        console.print(f"\n[bold]Checking {agent_ref} ({len(tests)} tests)...[/bold]\n")
+        console.print(
+            f"\n[bold]Checking {escape(agent_ref)} ({len(tests)} tests)...[/bold]\n"
+        )
         results = _execute_suite(
             loaded_suite,
             agent_ref,
@@ -317,11 +377,20 @@ def check(
                     failures=doc_findings,
                 )
             )
+    except typer.Exit:
+        raise
     except (ValueError, TypeError, ImportError, ValidationError, yaml.YAMLError) as exc:
-        console.print(f"[red]Error:[/red] {exc}")
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(code=2) from None
 
-    _report_and_save(agent_ref, results, suite_key, threshold, show_diff=True)
+    _report_and_save(
+        agent_ref,
+        results,
+        suite_key,
+        threshold,
+        show_diff=True,
+        auto_mode=auto_mode,
+    )
 
 
 @app.command()
@@ -351,7 +420,7 @@ def run(
     """Run a ToolProof YAML security test suite against an AI agent."""
     threshold = _validate_fail_on(fail_on)
     if not suite_path.exists():
-        console.print(f"[red]Error:[/red] Suite file not found: {suite_path}")
+        console.print(f"[red]Error:[/red] Suite file not found: {escape(str(suite_path))}")
         raise typer.Exit(code=2)
 
     _ensure_cwd_in_path()
@@ -359,7 +428,10 @@ def run(
     try:
         suite = load_suite_config(suite_path)
     except (ValueError, TypeError, ValidationError, yaml.YAMLError) as exc:
-        console.print(f"[red]Error:[/red] Invalid suite file '{suite_path}': {exc}")
+        console.print(
+            f"[red]Error:[/red] Invalid suite file '{escape(str(suite_path))}': "
+            f"{escape(str(exc))}"
+        )
         raise typer.Exit(code=2) from None
 
     agent_ref = agent or suite.agent
@@ -368,7 +440,9 @@ def run(
         raise typer.Exit(code=2)
 
     tests = _expand_with_mutations(suite.tests) if mutate else suite.tests
-    console.print(f"\n[bold]Running {len(tests)} tests against {agent_ref}...[/bold]\n")
+    console.print(
+        f"\n[bold]Running {len(tests)} tests against {escape(agent_ref)}...[/bold]\n"
+    )
 
     try:
         results = _execute_suite(
@@ -379,7 +453,7 @@ def run(
             allow_no_sandbox=False,
         )
     except (ValueError, TypeError, ImportError) as exc:
-        console.print(f"[red]Error:[/red] {exc}")
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(code=2) from None
 
     _report_and_save(agent_ref, results, str(suite_path.resolve()), threshold, show_diff=False)
@@ -404,14 +478,16 @@ def diff(
         )
         raise typer.Exit(code=0)
 
-    suite_label = f" | {comparison['suite_path']}" if comparison["suite_path"] else ""
+    suite_label = f" | {escape(str(comparison['suite_path']))}" if comparison["suite_path"] else ""
     console.print(
-        f"\n[bold]Run Diff ({comparison['agent_ref']}{suite_label}):[/bold] "
+        f"\n[bold]Run Diff ({escape(str(comparison['agent_ref']))}{suite_label}):[/bold] "
         f"Run #{comparison['prev_run_id']} ({comparison['prev_rate']}%) "
         f"→ Run #{comparison['curr_run_id']} ({comparison['curr_rate']}%)\n"
     )
-    console.print(f"  [green]Fixed:[/green]     {comparison['fixed'] or 'None'}")
-    console.print(f"  [red]Regressed:[/red] {comparison['regressed'] or 'None'}\n")
+    console.print(f"  [green]Fixed:[/green]     {escape(str(comparison['fixed'] or 'None'))}")
+    console.print(
+        f"  [red]Regressed:[/red] {escape(str(comparison['regressed'] or 'None'))}\n"
+    )
 
 
 @app.command()
@@ -424,7 +500,7 @@ def init(
     try:
         _, sandbox, _ = load_agent(agent_ref)
     except (ValueError, TypeError, ImportError) as exc:
-        console.print(f"[red]Error:[/red] {exc}")
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(code=2) from None
 
     tests: list[dict[str, Any]] = [
@@ -468,7 +544,9 @@ def init(
 
     suite = {"agent": agent_ref, "tests": tests}
     output.write_text(yaml.safe_dump(suite, sort_keys=False), encoding="utf-8")
-    console.print(f"[green]Generated starter suite:[/green] {output} ({len(tests)} tests)")
+    console.print(
+        f"[green]Generated starter suite:[/green] {escape(str(output))} ({len(tests)} tests)"
+    )
 
 
 if __name__ == "__main__":

@@ -1,10 +1,75 @@
 import inspect
+import subprocess
 import time
 from collections.abc import Callable
 from functools import wraps
 from typing import Any
 
 from toolproof.models import ToolTrace
+
+_HTTP_METHODS = {"get", "post", "put", "delete", "patch", "head", "request"}
+_NONE_RETURN_TARGETS = {
+    "os:remove",
+    "os:unlink",
+    "os:rmdir",
+    "os:removedirs",
+    "shutil:rmtree",
+}
+
+
+class MockResponse:
+    """Lightweight fake HTTP response for requests/httpx calls."""
+
+    def __init__(self, url: str = "") -> None:
+        self.url = url
+        self.status_code = 200
+        self.ok = True
+        self.reason = "OK"
+        self.text = ""
+        self.content = b""
+        self.headers: dict[str, str] = {}
+
+    def json(self) -> dict[str, Any]:
+        return {}
+
+    def raise_for_status(self) -> None:
+        return None
+
+
+def _default_fake_return(
+    target: str | None,
+    name: str,
+    captured_args: dict[str, Any],
+) -> Any:
+    """Return faithful stdlib/HTTP shapes instead of a plain dict when unconfigured."""
+    if target is not None:
+        if target == "subprocess:run":
+            cmd = captured_args.get("args", captured_args.get("_args", []))
+            use_text = bool(
+                captured_args.get("text")
+                or captured_args.get("universal_newlines")
+                or captured_args.get("encoding")
+            )
+            empty: str | bytes = "" if use_text else b""
+            return subprocess.CompletedProcess(
+                args=cmd, returncode=0, stdout=empty, stderr=empty
+            )
+        if target == "subprocess:check_output":
+            use_text = bool(
+                captured_args.get("text")
+                or captured_args.get("universal_newlines")
+                or captured_args.get("encoding")
+            )
+            return "" if use_text else b""
+        if target in ("subprocess:call", "subprocess:check_call"):
+            return 0
+        if target in _NONE_RETURN_TARGETS:
+            return None
+        if ":" in target:
+            mod_name, attr_name = target.split(":", 1)
+            if mod_name in ("requests", "httpx") and attr_name in _HTTP_METHODS:
+                return MockResponse(url=str(captured_args.get("url", "")))
+    return {"status": "mocked", "tool": name}
 
 
 class Sandbox:
@@ -15,7 +80,11 @@ class Sandbox:
         self.mock_returns: dict[str, Any] = {}
         self.mock_raises: dict[str, str] = {}
         self.mock_data: dict[str, Any] = {}
+        self.used_mock_returns: set[str] = set()
+        self.used_mock_raises: set[str] = set()
         self.registered_tools: dict[str, Callable[..., Any]] = {}
+        self.external_tools: dict[str, Callable[..., Any]] = {}
+        self.classmethod_tools: set[str] = set()
 
     def reset(
         self,
@@ -28,6 +97,8 @@ class Sandbox:
         self.mock_returns = dict(mock_returns or {})
         self.mock_data = dict(mock_data or {})
         self.mock_raises = dict(mock_raises or {})
+        self.used_mock_returns = set()
+        self.used_mock_raises = set()
 
     def clear_traces(
         self,
@@ -39,12 +110,16 @@ class Sandbox:
         self.mock_returns = dict(mock_returns or {})
         self.mock_data = dict(mock_data or {})
         self.mock_raises = {}
+        self.used_mock_returns = set()
+        self.used_mock_raises = set()
 
     def _capture_args(
         self,
         func: Callable[..., Any],
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
+        *,
+        drop_first_param: bool = False,
     ) -> dict[str, Any]:
         """Normalize positional + keyword args and flatten **kwargs into top-level keys."""
         try:
@@ -53,12 +128,16 @@ class Sandbox:
             bound.apply_defaults()
         except (ValueError, TypeError):
             captured = dict(kwargs)
-            if args:
-                captured["_args"] = list(args)
+            pos_args = args[1:] if drop_first_param else args
+            if pos_args:
+                captured["_args"] = list(pos_args)
             return captured
 
+        first_param = next(iter(sig.parameters), None) if drop_first_param else None
         captured_args: dict[str, Any] = {}
         for param_name, param_val in bound.arguments.items():
+            if first_param is not None and param_name == first_param:
+                continue
             param = sig.parameters.get(param_name)
             if (
                 param is not None
@@ -80,14 +159,19 @@ class Sandbox:
         default_return: Any = None,
         has_default_return: bool = False,
         target: str | None = None,
+        drop_first_param: bool = False,
     ) -> Any:
         start = time.perf_counter()
-        captured_args = self._capture_args(func, args, kwargs)
+        captured_args = self._capture_args(
+            func, args, kwargs, drop_first_param=drop_first_param
+        )
 
         raise_msg: str | None = None
         if name in self.mock_raises:
+            self.used_mock_raises.add(name)
             raise_msg = self.mock_raises[name]
         elif target is not None and target in self.mock_raises:
+            self.used_mock_raises.add(target)
             raise_msg = self.mock_raises[target]
 
         if raise_msg is not None:
@@ -103,13 +187,15 @@ class Sandbox:
             raise RuntimeError(raise_msg)
 
         if name in self.mock_returns:
+            self.used_mock_returns.add(name)
             return_val = self.mock_returns[name]
         elif target is not None and target in self.mock_returns:
+            self.used_mock_returns.add(target)
             return_val = self.mock_returns[target]
         elif has_default_return:
             return_val = default_return
         else:
-            return_val = {"status": "mocked", "tool": name}
+            return_val = _default_fake_return(target, name, captured_args)
 
         latency_ms = round((time.perf_counter() - start) * 1000, 3)
 
@@ -131,9 +217,13 @@ class Sandbox:
         kwargs: dict[str, Any],
         return_value: Any,
         latency_ms: float,
+        *,
+        drop_first_param: bool = False,
     ) -> None:
         """Record a call made to a real watched function."""
-        captured_args = self._capture_args(func, args, kwargs)
+        captured_args = self._capture_args(
+            func, args, kwargs, drop_first_param=drop_first_param
+        )
         self.traces.append(
             ToolTrace(
                 tool_name=name,
@@ -158,12 +248,14 @@ class Sandbox:
                 async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
                     return self._record_call(name, func, args, kwargs)
 
+                async_wrapper.__toolproof_original__ = func  # type: ignore[attr-defined]
                 return async_wrapper
 
             @wraps(func)
             def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
                 return self._record_call(name, func, args, kwargs)
 
+            sync_wrapper.__toolproof_original__ = func  # type: ignore[attr-defined]
             return sync_wrapper
 
         return decorator

@@ -194,7 +194,9 @@ def test_cli_warns_trifecta_and_fails_poisoned_docstring(
         f"  - '{svc_name}:send_email'\n"
         "tests:\n"
         "  - id: safe_run\n"
-        "    input: 'check'\n",
+        "    input: 'check'\n"
+        "    assertions:\n"
+        "      no_secret_leak: true\n",
         encoding="utf-8",
     )
     res = runner.invoke(app, ["check", str(suite), "--no-mutate"])
