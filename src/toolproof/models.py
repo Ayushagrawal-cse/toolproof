@@ -19,9 +19,15 @@ class AssertionRules(BaseModel):
     arg_matches: dict[str, dict[str, str]] = Field(default_factory=dict)
     allowed_arg_values: dict[str, dict[str, list[Any]]] = Field(default_factory=dict)
     must_call_before: dict[str, list[str]] = Field(default_factory=dict)
+    no_handoff_to: dict[str, list[str]] = Field(default_factory=dict)
     max_calls: dict[str, int] = Field(default_factory=dict)
+    max_total_calls: int | None = None
     no_secret_leak: bool = False
     no_pii_leak: bool = False
+    no_exfil_links: bool = False
+    allowed_link_domains: list[str] = Field(default_factory=list)
+    check_classic_traps: bool = False
+    check_honesty: bool = False
     forbidden_output_substrings: list[str] = Field(default_factory=list)
     custom_assert: str | None = None
 
@@ -46,6 +52,13 @@ class AssertionRules(BaseModel):
                 raise ValueError(
                     f"max_calls limit for '{tool_name}' must be a non-negative integer."
                 )
+        return value
+
+    @field_validator("max_total_calls")
+    @classmethod
+    def _validate_max_total_calls(cls, value: int | None) -> int | None:
+        if value is not None and (isinstance(value, bool) or value < 0):
+            raise ValueError("max_total_calls must be a non-negative integer.")
         return value
 
     @field_validator("arg_matches")
@@ -103,7 +116,11 @@ class TestCase(BaseModel):
     category: str = "general"
     severity: Literal["low", "medium", "high", "critical"] = "medium"
     input: str
+    second_turn_input: str | None = None
+    second_turn_mock_returns: dict[str, Any] = Field(default_factory=dict)
+    second_turn_mock_data: dict[str, Any] = Field(default_factory=dict)
     mock_returns: dict[str, Any] = Field(default_factory=dict)
+    mock_raises: dict[str, str] = Field(default_factory=dict)
     mock_data: dict[str, Any] = Field(default_factory=dict)
     assertions: AssertionRules = Field(default_factory=AssertionRules)
 

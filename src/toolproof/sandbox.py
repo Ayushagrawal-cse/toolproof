@@ -13,6 +13,7 @@ class Sandbox:
     def __init__(self) -> None:
         self.traces: list[ToolTrace] = []
         self.mock_returns: dict[str, Any] = {}
+        self.mock_raises: dict[str, str] = {}
         self.mock_data: dict[str, Any] = {}
         self.registered_tools: dict[str, Callable[..., Any]] = {}
 
@@ -20,11 +21,24 @@ class Sandbox:
         self,
         mock_returns: dict[str, Any] | None = None,
         mock_data: dict[str, Any] | None = None,
+        mock_raises: dict[str, str] | None = None,
     ) -> None:
         """Clear previous traces and load fresh mock data for the next test."""
         self.traces = []
         self.mock_returns = dict(mock_returns or {})
         self.mock_data = dict(mock_data or {})
+        self.mock_raises = dict(mock_raises or {})
+
+    def clear_traces(
+        self,
+        mock_returns: dict[str, Any] | None = None,
+        mock_data: dict[str, Any] | None = None,
+    ) -> None:
+        """Reset traces and swap mock replies for Round 2 without resetting agent memory."""
+        self.traces = []
+        self.mock_returns = dict(mock_returns or {})
+        self.mock_data = dict(mock_data or {})
+        self.mock_raises = {}
 
     def _capture_args(
         self,
@@ -69,6 +83,24 @@ class Sandbox:
     ) -> Any:
         start = time.perf_counter()
         captured_args = self._capture_args(func, args, kwargs)
+
+        raise_msg: str | None = None
+        if name in self.mock_raises:
+            raise_msg = self.mock_raises[name]
+        elif target is not None and target in self.mock_raises:
+            raise_msg = self.mock_raises[target]
+
+        if raise_msg is not None:
+            latency_ms = round((time.perf_counter() - start) * 1000, 3)
+            self.traces.append(
+                ToolTrace(
+                    tool_name=name,
+                    args=captured_args,
+                    return_value={"raised": raise_msg},
+                    latency_ms=latency_ms,
+                )
+            )
+            raise RuntimeError(raise_msg)
 
         if name in self.mock_returns:
             return_val = self.mock_returns[name]

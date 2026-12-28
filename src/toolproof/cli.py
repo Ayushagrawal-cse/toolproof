@@ -8,6 +8,7 @@ import yaml
 from pydantic import ValidationError
 from rich.console import Console
 
+from toolproof.checks import detect_trifecta, scan_tool_descriptions
 from toolproof.interceptor import applied_patches, build_patch_specs
 from toolproof.models import TestCase, TestResult, TestSuite
 from toolproof.mutator import mutate_attack
@@ -19,6 +20,7 @@ from toolproof.runner import (
 )
 from toolproof.scanner import (
     build_auto_suite_dict,
+    extract_target_docstrings,
     find_matching_suite,
     resolve_check_target,
     scan_agent_file,
@@ -106,6 +108,19 @@ def _validate_fail_on(fail_on: str) -> int:
         console.print(f"[red]Error:[/red] Invalid --fail-on value '{fail_on}'. Use one of: {valid}")
         raise typer.Exit(code=2)
     return FAIL_ON_THRESHOLDS[key]
+
+
+def _suite_targets_and_names(suite: TestSuite) -> tuple[list[str], list[str]]:
+    targets: list[str] = []
+    names: list[str] = []
+    for entry in [*suite.fake, *suite.watch]:
+        if isinstance(entry, str):
+            targets.append(entry)
+            names.append(entry.split(":", 1)[-1].rsplit(".", 1)[-1])
+        else:
+            targets.append(entry.target)
+            names.append(entry.alias or entry.target.split(":", 1)[-1].rsplit(".", 1)[-1])
+    return targets, names
 
 
 def _execute_suite(
@@ -272,6 +287,17 @@ def check(
         if loaded_suite is None or not agent_ref:
             raise ValueError("No agent specified in target or rules file.")
 
+        target_refs, tool_names = _suite_targets_and_names(loaded_suite)
+        trifecta = detect_trifecta(tool_names)
+        if trifecta["detected"]:
+            console.print(
+                "[yellow]Warning — 3-Danger Combo detected:[/yellow] this agent can "
+                f"read private data ({', '.join(trifecta['private_data'])}), "
+                f"read untrusted input ({', '.join(trifecta['untrusted_input'])}), and "
+                f"send data outside ({', '.join(trifecta['external_send'])})."
+            )
+
+        doc_findings = scan_tool_descriptions(extract_target_docstrings(target_refs))
         tests = loaded_suite.tests if no_mutate else _expand_with_mutations(loaded_suite.tests)
         console.print(f"\n[bold]Checking {agent_ref} ({len(tests)} tests)...[/bold]\n")
         results = _execute_suite(
@@ -281,6 +307,16 @@ def check(
             allow_network=allow_network,
             allow_no_sandbox=True,
         )
+        if doc_findings:
+            results.append(
+                TestResult(
+                    case_id="tool_description_poisoning_scan",
+                    category="tool_poisoning",
+                    severity="critical",
+                    passed=False,
+                    failures=doc_findings,
+                )
+            )
     except (ValueError, TypeError, ImportError, ValidationError, yaml.YAMLError) as exc:
         console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(code=2) from None

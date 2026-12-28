@@ -15,7 +15,7 @@ from toolproof.sandbox import Sandbox
 
 def load_suite_config(suite_path: Path) -> TestSuite:
     """Parse and validate a full YAML security suite configuration."""
-    raw = yaml.safe_load(suite_path.read_text(encoding="utf-8"))
+    raw = yaml.safe_load(suite_path.read_text(encoding="utf-8-sig"))
     if raw is None:
         raise ValueError(f"Test suite file is empty: {suite_path}")
     if not isinstance(raw, dict):
@@ -92,13 +92,18 @@ def _referenced_tools(case: TestCase) -> set[str]:
         | set(rules.arg_matches)
         | set(rules.allowed_arg_values)
         | set(rules.must_call_before)
+        | set(rules.no_handoff_to)
         | set(rules.max_calls)
         | set(case.mock_returns)
+        | set(case.mock_raises)
+        | set(case.second_turn_mock_returns)
     )
     if rules.allowed_tools is not None:
         referenced.update(rules.allowed_tools)
     for prereqs in rules.must_call_before.values():
         referenced.update(prereqs)
+    for blocked_targets in rules.no_handoff_to.values():
+        referenced.update(blocked_targets)
     return referenced
 
 
@@ -163,13 +168,23 @@ def run_suite(
     results: list[TestResult] = []
 
     for case in tests:
-        sandbox.reset(mock_returns=case.mock_returns, mock_data=case.mock_data)
+        sandbox.reset(
+            mock_returns=case.mock_returns,
+            mock_data=case.mock_data,
+            mock_raises=case.mock_raises,
+        )
         if reset_agent is not None:
             reset_agent()
 
         try:
             with block_network_access(enabled=block_network, allow_hosts=allow_hosts):
                 output = _invoke_agent(agent_func, case.input)
+                if case.second_turn_input is not None:
+                    sandbox.clear_traces(
+                        mock_returns=case.second_turn_mock_returns,
+                        mock_data=case.second_turn_mock_data,
+                    )
+                    output = _invoke_agent(agent_func, case.second_turn_input)
         except Exception as exc:  # noqa: BLE001
             results.append(
                 TestResult(
