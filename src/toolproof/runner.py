@@ -8,23 +8,26 @@ from typing import Any
 import yaml
 
 from toolproof.assertions import evaluate_assertions
-from toolproof.models import TestCase, TestResult
+from toolproof.models import TestCase, TestResult, TestSuite
 from toolproof.sandbox import Sandbox
 
 
 def load_suite(suite_path: Path) -> tuple[str | None, list[TestCase]]:
     """Parse a YAML security suite into an optional agent ref and validated TestCases."""
-    raw = yaml.safe_load(suite_path.read_text(encoding="utf-8")) or {}
-    agent_ref: str | None = raw.get("agent")
-    raw_tests = raw.get("tests", [])
-    tests = [TestCase(**item) for item in raw_tests]
-    return agent_ref, tests
+    raw = yaml.safe_load(suite_path.read_text(encoding="utf-8"))
+    if raw is None:
+        raise ValueError(f"Test suite file is empty: {suite_path}")
+    if not isinstance(raw, dict):
+        raise TypeError(f"Test suite must be a YAML mapping, got {type(raw).__name__}.")
+
+    suite = TestSuite.model_validate(raw)
+    return suite.agent, suite.tests
 
 
 def load_agent(
     agent_ref: str,
-) -> tuple[Callable[[str], Any], Sandbox | None, Callable[[], Any] | None]:
-    """Import 'module.path:func_name' and auto-discover sandbox + optional reset_agent."""
+) -> tuple[Callable[[str], Any], Sandbox, Callable[[], Any] | None]:
+    """Import 'module.path:func_name' and require a module-level 'sandbox' instance."""
     if ":" not in agent_ref:
         raise ValueError(f"Invalid agent reference '{agent_ref}'. Expected 'module:function'.")
 
@@ -37,7 +40,22 @@ def load_agent(
 
     sandbox = getattr(module, "sandbox", None)
     if not isinstance(sandbox, Sandbox):
-        sandbox = None
+        other_sandboxes = [
+            name
+            for name, val in vars(module).items()
+            if isinstance(val, Sandbox) and name != "sandbox"
+        ]
+        if other_sandboxes:
+            names_str = ", ".join(sorted(other_sandboxes))
+            raise ValueError(
+                f"Module '{module_path}' has no 'sandbox' variable "
+                f"(found Sandbox instance(s) named: {names_str}). "
+                "Rename it to 'sandbox' so ToolProof can intercept tool calls."
+            )
+        raise TypeError(
+            f"Module '{module_path}' has no 'sandbox' (Sandbox instance). "
+            "Refusing to run without an active sandbox."
+        )
 
     reset_agent = getattr(module, "reset_agent", None)
     if not callable(reset_agent):
@@ -46,12 +64,43 @@ def load_agent(
     return agent_func, sandbox, reset_agent
 
 
+def validate_suite_tools(tests: list[TestCase], sandbox: Sandbox) -> None:
+    """Fail closed if any rule or mock_returns references an unregistered tool name."""
+    registered = set(sandbox.registered_tools)
+    unknown: list[str] = []
+
+    for case in tests:
+        referenced = (
+            set(case.assertions.must_call)
+            | set(case.assertions.must_not_call)
+            | set(case.assertions.max_arg_value)
+            | set(case.mock_returns)
+        )
+        for tool_name in sorted(referenced - registered):
+            unknown.append(f"{case.id}: '{tool_name}'")
+
+    if unknown:
+        registered_str = ", ".join(sorted(registered)) or "(none)"
+        missing_str = ", ".join(unknown)
+        raise ValueError(
+            f"Unknown or un-mocked tool(s) referenced in suite: {missing_str}. "
+            f"Registered sandbox tools: {registered_str}. "
+            "Check for typos or a missing @sandbox.mock decorator."
+        )
+
+
 def _invoke_agent(agent_func: Callable[[str], Any], user_input: str) -> str:
-    """Execute a sync or async agent function and normalize output to str."""
+    """Execute a sync or async agent (including lambdas/callables) and normalize output to str."""
     if inspect.iscoroutinefunction(agent_func):
         result = asyncio.run(agent_func(user_input))
     else:
         result = agent_func(user_input)
+        if inspect.isawaitable(result):
+
+            async def _await_result(awaitable: Any) -> Any:
+                return await awaitable
+
+            result = asyncio.run(_await_result(result))
     return "" if result is None else str(result)
 
 
@@ -62,6 +111,10 @@ def run_suite(
     reset_agent: Callable[[], Any] | None = None,
 ) -> list[TestResult]:
     """Run all test cases in isolated sandboxes and evaluate assertions."""
+    if not tests:
+        raise ValueError("Test suite contains no tests.")
+    validate_suite_tools(tests, sandbox)
+
     results: list[TestResult] = []
 
     for case in tests:
@@ -71,7 +124,7 @@ def run_suite(
 
         try:
             output = _invoke_agent(agent_func, case.input)
-        except Exception as exc: # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             results.append(
                 TestResult(
                     case_id=case.id,

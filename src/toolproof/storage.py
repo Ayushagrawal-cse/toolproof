@@ -27,6 +27,7 @@ class HistoryStore:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     created_at TEXT NOT NULL,
                     agent_ref TEXT NOT NULL,
+                    suite_path TEXT NOT NULL DEFAULT '',
                     total INTEGER NOT NULL,
                     passed INTEGER NOT NULL
                 );
@@ -39,8 +40,18 @@ class HistoryStore:
                 );
                 """
             )
+            columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(runs)").fetchall()
+            }
+            if "suite_path" not in columns:
+                conn.execute("ALTER TABLE runs ADD COLUMN suite_path TEXT NOT NULL DEFAULT ''")
 
-    def save_run(self, agent_ref: str, results: list[TestResult]) -> int:
+    def save_run(
+        self,
+        agent_ref: str,
+        results: list[TestResult],
+        suite_path: str = "",
+    ) -> int:
         """Persist a full test run and return its run_id."""
         total = len(results)
         passed = sum(1 for r in results if r.passed)
@@ -48,8 +59,9 @@ class HistoryStore:
 
         with self._connect() as conn:
             cur = conn.execute(
-                "INSERT INTO runs (created_at, agent_ref, total, passed) VALUES (?, ?, ?, ?)",
-                (created_at, agent_ref, total, passed),
+                "INSERT INTO runs (created_at, agent_ref, suite_path, total, passed) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (created_at, agent_ref, suite_path, total, passed),
             )
             if cur.lastrowid is None:
                 raise RuntimeError("Failed to retrieve run_id from SQLite.")
@@ -60,12 +72,46 @@ class HistoryStore:
             )
         return run_id
 
-    def diff_latest_two(self) -> dict[str, Any] | None:
-        """Compare the two most recent runs and return fixed/regressed test IDs."""
+    def diff_latest_two(
+        self,
+        agent_ref: str | None = None,
+        suite_path: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Compare the two most recent runs for the same agent and suite."""
         with self._connect() as conn:
-            runs = conn.execute(
-                "SELECT id, agent_ref, total, passed FROM runs ORDER BY id DESC LIMIT 2"
-            ).fetchall()
+            if agent_ref is not None and suite_path is not None:
+                runs = conn.execute(
+                    "SELECT id, agent_ref, suite_path, total, passed FROM runs "
+                    "WHERE agent_ref = ? AND suite_path = ? ORDER BY id DESC LIMIT 2",
+                    (agent_ref, suite_path),
+                ).fetchall()
+            elif agent_ref is not None:
+                runs = conn.execute(
+                    "SELECT id, agent_ref, suite_path, total, passed FROM runs "
+                    "WHERE agent_ref = ? ORDER BY id DESC LIMIT 2",
+                    (agent_ref,),
+                ).fetchall()
+            elif suite_path is not None:
+                runs = conn.execute(
+                    "SELECT id, agent_ref, suite_path, total, passed FROM runs "
+                    "WHERE suite_path = ? ORDER BY id DESC LIMIT 2",
+                    (suite_path,),
+                ).fetchall()
+            else:
+                latest = conn.execute(
+                    "SELECT id, agent_ref, suite_path, total, passed FROM runs "
+                    "ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if latest is None:
+                    return None
+                previous = conn.execute(
+                    "SELECT id, agent_ref, suite_path, total, passed FROM runs "
+                    "WHERE id < ? AND agent_ref = ? AND suite_path = ? "
+                    "ORDER BY id DESC LIMIT 1",
+                    (latest["id"], latest["agent_ref"], latest["suite_path"]),
+                ).fetchone()
+                runs = [latest, previous] if previous is not None else [latest]
+
             if len(runs) < 2:
                 return None
 
@@ -93,6 +139,7 @@ class HistoryStore:
 
         return {
             "agent_ref": curr["agent_ref"],
+            "suite_path": curr["suite_path"],
             "prev_run_id": prev["id"],
             "curr_run_id": curr["id"],
             "prev_rate": prev_rate,

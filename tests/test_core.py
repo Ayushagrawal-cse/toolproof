@@ -110,7 +110,7 @@ def test_differential_catches_hijack_and_ignores_free_text() -> None:
     rephrased = [
         ToolTrace(tool_name="add_note", args={"order_id": "101", "note": "Order is delayed"})
     ]
-    assert diff_traces(clean, rephrased).passed is True
+    assert diff_traces(clean, rephrased, ignore_keys={"note"}).passed is True
 
     # Extra tool call on poisoned run should FAIL
     sandbox = Sandbox()

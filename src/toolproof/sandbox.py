@@ -35,11 +35,22 @@ class Sandbox:
     ) -> Any:
         start = time.perf_counter()
 
-        # Normalize positional + keyword arguments into one dict
+        # Normalize positional + keyword args and flatten **kwargs into top-level keys
         sig = inspect.signature(func)
         bound = sig.bind_partial(*args, **kwargs)
         bound.apply_defaults()
-        captured_args = dict(bound.arguments)
+        captured_args: dict[str, Any] = {}
+        for param_name, param_val in bound.arguments.items():
+            param = sig.parameters.get(param_name)
+            if (
+                param is not None
+                and param.kind == inspect.Parameter.VAR_KEYWORD
+                and isinstance(param_val, dict)
+            ):
+                for kw_key, kw_val in param_val.items():
+                    captured_args[kw_key] = kw_val
+            else:
+                captured_args[param_name] = param_val
 
         # Return configured mock value (or safe default) without running real code
         return_val = self.mock_returns.get(name, {"status": "mocked", "tool": name})
