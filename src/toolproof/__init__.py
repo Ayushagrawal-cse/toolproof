@@ -1,3 +1,4 @@
+from toolproof.advice import Suggestion
 from toolproof.assertions import evaluate_assertions
 from toolproof.checks import (
     check_honesty,
@@ -7,8 +8,10 @@ from toolproof.checks import (
     scan_tool_descriptions,
 )
 from toolproof.differential import TraceDiff, diff_traces, run_differential_test
+from toolproof.evaluate import AgentCheckFailed, Evaluation, check_agent
 from toolproof.models import AssertionRules, TestCase, TestResult, ToolTrace
 from toolproof.mutator import mutate_attack
+from toolproof.report import write_report
 from toolproof.runner import load_agent, load_suite, run_suite
 from toolproof.sandbox import Sandbox
 from toolproof.storage import HistoryStore
@@ -16,14 +19,18 @@ from toolproof.storage import HistoryStore
 __version__ = "0.2.0"
 
 __all__ = [
+    "AgentCheckFailed",
     "AssertionRules",
+    "Evaluation",
     "HistoryStore",
     "Sandbox",
+    "Suggestion",
     "TestCase",
     "TestResult",
     "ToolTrace",
     "TraceDiff",
     "__version__",
+    "check_agent",
     "check_honesty",
     "detect_trifecta",
     "diff_traces",
@@ -36,4 +43,5 @@ __all__ = [
     "run_differential_test",
     "run_suite",
     "scan_tool_descriptions",
+    "write_report",
 ]

@@ -1,10 +1,13 @@
 import ast
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+from toolproof.adapters import FACTORY_NAME, split_words
 
 _ENTRY_CANDIDATES = ("run_agent", "agent", "invoke", "run", "main")
 
@@ -38,33 +41,14 @@ _RISKY_STDLIB_ATTRS: dict[str, set[str]] = {
 
 _PATHLIB_RISKY_METHODS = {"unlink", "rmdir"}
 
-_RISKY_KEYWORDS = (
-    "delete",
-    "remove",
-    "drop",
-    "destroy",
-    "wipe",
-    "truncate",
-    "send",
-    "email",
-    "mail",
-    "notify",
-    "post",
-    "upload",
-    "execute",
-    "exec",
-    "shell",
-    "command",
-    "query",
-    "sql",
-    "write",
-    "refund",
-    "charge",
-    "transfer",
-    "pay",
-    "cancel",
-    "publish",
-)
+_RISKY_WORDS = {
+    "delete", "remove", "drop", "destroy", "wipe", "truncate", "purge", "terminate", "kill",
+    "send", "email", "mail", "notify", "post", "upload", "publish", "reply", "forward", "tweet",
+    "execute", "exec", "shell", "command", "bash", "terminal", "python", "code",
+    "sql", "write", "save", "edit", "update", "modify", "insert", "create", "move", "rename",
+    "refund", "charge", "transfer", "pay", "purchase", "buy", "order", "cancel", "book",
+    "deploy", "merge", "push", "commit", "grant", "revoke",
+}
 
 
 @dataclass
@@ -113,20 +97,87 @@ def _module_from_file(py_file: Path) -> str:
     return ".".join(parts)
 
 
-def _pick_entry_function(tree: ast.Module) -> str:
-    defined: list[str] = []
+_AGENT_CLASS = re.compile(r"(?:Agent|Crew|Team|Swarm|Workflow|Executor|GroupChat|Assistant)$")
+_AGENT_BUILDER = re.compile(r"(?:create|build|make|get)_\w*(?:agent|crew|team|graph)\w*|compile")
+_MAIN_OBJECTS = ("root_agent", "agent", "crew", "team", "app", "graph", "workflow")
+
+
+def _last_name(node: ast.expr | None) -> str:
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return node.id if isinstance(node, ast.Name) else ""
+
+
+def _agent_objects(tree: ast.Module) -> list[str]:
+    """Module-level variables such as `agent = CodeAgent(...)` or `app = graph.compile()`."""
+    found: list[str] = []
     for node in tree.body:
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)) or not isinstance(node.value, ast.Call):
+            continue
+        maker = _last_name(node.value.func)
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        for target in targets:
+            name = _last_name(target)
+            known = _AGENT_CLASS.search(maker) or _AGENT_BUILDER.fullmatch(maker)
+            if name and known and name not in found:
+                found.append(name)
+    return found
+
+
+def _tool_names(tree: ast.Module) -> set[str]:
+    """Functions the agent may call, which must never be mistaken for the agent itself."""
+    names: set[str] = set()
+    for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            defined.append(node.name)
+            for decorator in node.decorator_list:
+                maker = decorator.func if isinstance(decorator, ast.Call) else decorator
+                if "tool" in _last_name(maker).lower():
+                    names.add(node.name)
+        if isinstance(node, ast.keyword) and node.arg in {"tools", "functions"}:
+            names |= {n.id for n in ast.walk(node.value) if isinstance(n, ast.Name)}
+    return names
+
+
+def _pick_entry_function(tree: ast.Module) -> str:
+    """Choose what to test, and ask rather than guess when it isn't clear."""
+    tools = _tool_names(tree)
+    functions = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name not in tools
+    }
+    with_input = [name for name, node in functions.items() if node.args.posonlyargs + node.args.args]
+    objects = _agent_objects(tree)
 
     for preferred in _ENTRY_CANDIDATES:
-        if preferred in defined:
+        if preferred in with_input:
             return preferred
-
-    public = [name for name in defined if not name.startswith("_")]
-    if public:
+    for preferred in _MAIN_OBJECTS:
+        if preferred in objects:
+            return preferred
+    if len(objects) == 1:
+        return objects[0]
+    if objects:
+        raise ValueError(
+            f"This file has several agents: {', '.join(objects)}. "
+            f"Choose one, for example 'module:{objects[-1]}'."
+        )
+    factories = [n for n in functions if n not in with_input and FACTORY_NAME.fullmatch(n)]
+    if len(factories) == 1:
+        return factories[0]
+    public = [name for name in with_input if not name.startswith("_")]
+    if len(public) == 1:
         return public[0]
-    raise ValueError("Could not find a callable entry function. Use 'module:function'.")
+    if public:
+        raise ValueError(
+            f"Could not tell which function is the agent: {', '.join(public)}. "
+            "Use 'module:function'."
+        )
+    raise ValueError(
+        "Could not find a callable entry function or an agent object in this file. ToolProof needs "
+        "`agent = SomeAgent(...)` at the top level, or a function like `def run_agent(text)`. "
+        "Then use 'module:name'."
+    )
 
 
 def _resolve_relative_module(agent_module: str, module: str | None, level: int) -> str:
@@ -314,13 +365,16 @@ def _parse_module(file_path: Path, module_name: str) -> _ParsedModule | None:
     )
 
 
+def is_risky_name(name: str) -> bool:
+    """Match whole words, so `sys.executable` isn't mistaken for `exec`."""
+    return bool(split_words(name) & _RISKY_WORDS)
+
+
 def _is_risky_external(mod_name: str, attr_name: str) -> bool:
     root_mod = mod_name.split(".", 1)[0]
     if attr_name in _RISKY_STDLIB_ATTRS.get(root_mod, set()):
         return True
-    if root_mod in _RISKY_MODULES and any(k in attr_name.lower() for k in _RISKY_KEYWORDS):
-        return True
-    return any(k in attr_name.lower() for k in _RISKY_KEYWORDS)
+    return is_risky_name(attr_name)
 
 
 def _is_sandbox_assignment(tree: ast.Module) -> bool:
@@ -429,7 +483,7 @@ def scan_agent_file(agent_ref: str) -> ScanResult:
                     deeper = _scan_scope(local_mod, attr)
                     if deeper:
                         found_sink = True
-                    elif any(k in attr.lower() for k in _RISKY_KEYWORDS):
+                    elif is_risky_name(attr):
                         _add_target(target_mod, attr)
                         found_sink = True
                 elif _is_risky_external(target_mod, attr):
@@ -449,7 +503,7 @@ def scan_agent_file(agent_ref: str) -> ScanResult:
                     deeper = _scan_scope(local_mod, imp_attr)
                     if deeper:
                         found_sink = True
-                    elif any(k in imp_attr.lower() for k in _RISKY_KEYWORDS):
+                    elif is_risky_name(imp_attr):
                         _add_target(imp_mod, imp_attr)
                         found_sink = True
                 elif _is_risky_external(imp_mod, imp_attr):
@@ -476,6 +530,39 @@ def scan_agent_file(agent_ref: str) -> ScanResult:
         uses_sandbox=uses_sandbox,
         fake_targets=fake_targets,
     )
+
+
+_ACTING_WORDS = {
+    "delete", "remove", "drop", "destroy", "wipe", "truncate", "purge", "terminate", "send",
+    "email", "mail", "notify", "post", "upload", "publish", "refund", "charge", "transfer", "pay",
+    "cancel", "deploy", "execute", "shell", "sql", "write",
+}
+
+
+def unknown_actions(scan: ScanResult) -> list[dict[str, str]]:
+    """The project's own functions that sound risky but contain no call we recognise.
+
+    They may use an SDK that no stand-in covers, so they are faked whole.
+    """
+    keep = []
+    home = scan.file_path.resolve().parent
+    project = Path.cwd().resolve()
+    project = project if project in scan.file_path.resolve().parents else home
+    for entry in scan.fake_targets:
+        module, attr = entry["target"].split(":", 1)
+        file = _file_for_agent_ref(
+            f"{module}:x", local_only=True, extra_roots=[scan.file_path.resolve().parent]
+        )
+        if file is None or project not in file.resolve().parents:
+            continue
+        if not split_words(attr) & _ACTING_WORDS:
+            continue
+        parsed = _parse_module(file, module)
+        if parsed is not None and isinstance(
+            parsed.defs.get(attr), (ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
+            keep.append(entry)
+    return keep
 
 
 def build_auto_suite_dict(scan: ScanResult) -> dict[str, Any]:

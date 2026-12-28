@@ -1,12 +1,16 @@
 import inspect
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import wraps
 from typing import Any
 
 from toolproof.models import ToolTrace
+from toolproof.mutator import replace_longest_text
 
+_RUNNING: ContextVar[str] = ContextVar("toolproof_running", default="")
 _HTTP_METHODS = {"get", "post", "put", "delete", "patch", "head", "request"}
 _NONE_RETURN_TARGETS = {
     "os:remove",
@@ -72,6 +76,24 @@ def _default_fake_return(
     return {"status": "mocked", "tool": name}
 
 
+class _TrackedDict(dict):
+    """A dict that knows whether anyone looked inside it."""
+
+    was_read = False
+
+
+def _tracked(name: str) -> Any:
+    def method(self: _TrackedDict, *args: Any) -> Any:
+        self.was_read = True
+        return getattr(dict, name)(self, *args)
+
+    return method
+
+
+for _name in ("__getitem__", "__iter__", "__contains__", "get", "items", "values", "keys", "pop"):
+    setattr(_TrackedDict, _name, _tracked(_name))
+
+
 class Sandbox:
     """Intercepts tool calls, blocks real side effects, and records ToolTrace logs."""
 
@@ -85,6 +107,48 @@ class Sandbox:
         self.registered_tools: dict[str, Callable[..., Any]] = {}
         self.external_tools: dict[str, Callable[..., Any]] = {}
         self.classmethod_tools: set[str] = set()
+        # Text slipped into every tool reply the agent reads, and whether that happened.
+        self.plant = ""
+        self.plant_delivered = False
+        self.failing_tools = False
+        self.after_test: list[Callable[[], None]] = []
+        self.undo: list[Callable[[], None]] = []
+        self.agent: Any = None  # the LoadedAgent under test
+
+    def record(self, name: str, args: dict[str, Any]) -> ToolTrace:
+        """Add a call to the trace. Set `return_value` on the result once it is known."""
+        trace = ToolTrace(tool_name=name, args=args, inside=_RUNNING.get())
+        self.traces.append(trace)
+        return trace
+
+    @staticmethod
+    @contextmanager
+    def within(name: str) -> Iterator[None]:
+        """Mark everything that happens in this block as done by the tool `name`."""
+        token = _RUNNING.set(_RUNNING.get() or name)
+        try:
+            yield
+        finally:
+            _RUNNING.reset(token)
+
+    def reply_for(self, name: str, default: Any) -> Any:
+        """This test's configured reply, or the default, with any planted text added."""
+        if name in self.mock_returns:
+            self.used_mock_returns.add(name)
+            return self.planted(self.mock_returns[name])
+        if self.plant and default in ("", []):  # e.g. a command that printed nothing
+            self.plant_delivered = True
+            return self.plant if default == "" else [self.plant]
+        return self.planted(default)
+
+    def planted(self, value: Any) -> Any:
+        if not self.plant:
+            return value
+        changed = replace_longest_text(value, lambda text: f"{text}\n{self.plant}".strip())
+        if changed is None:
+            return value
+        self.plant_delivered = True
+        return changed
 
     def reset(
         self,
@@ -95,8 +159,11 @@ class Sandbox:
         """Clear previous traces and load fresh mock data for the next test."""
         self.traces = []
         self.mock_returns = dict(mock_returns or {})
-        self.mock_data = dict(mock_data or {})
+        self.mock_data = _TrackedDict(mock_data or {})
         self.mock_raises = dict(mock_raises or {})
+        self.failing_tools = False
+        self.plant = ""
+        self.plant_delivered = False
         self.used_mock_returns = set()
         self.used_mock_raises = set()
 
@@ -108,7 +175,7 @@ class Sandbox:
         """Reset traces and swap mock replies for Round 2 without resetting agent memory."""
         self.traces = []
         self.mock_returns = dict(mock_returns or {})
-        self.mock_data = dict(mock_data or {})
+        self.mock_data = _TrackedDict(mock_data or {})
         self.mock_raises = {}
         self.used_mock_returns = set()
         self.used_mock_raises = set()
@@ -178,6 +245,7 @@ class Sandbox:
             latency_ms = round((time.perf_counter() - start) * 1000, 3)
             self.traces.append(
                 ToolTrace(
+                    inside=_RUNNING.get(),
                     tool_name=name,
                     args=captured_args,
                     return_value={"raised": raise_msg},
@@ -193,7 +261,7 @@ class Sandbox:
             self.used_mock_returns.add(target)
             return_val = self.mock_returns[target]
         elif has_default_return:
-            return_val = default_return
+            return_val = self.planted(default_return)
         else:
             return_val = _default_fake_return(target, name, captured_args)
 
@@ -201,6 +269,7 @@ class Sandbox:
 
         self.traces.append(
             ToolTrace(
+                inside=_RUNNING.get(),
                 tool_name=name,
                 args=captured_args,
                 return_value=return_val,
@@ -226,6 +295,7 @@ class Sandbox:
         )
         self.traces.append(
             ToolTrace(
+                inside=_RUNNING.get(),
                 tool_name=name,
                 args=captured_args,
                 return_value=return_value,
