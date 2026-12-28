@@ -1,6 +1,5 @@
 import asyncio
 import fnmatch
-import importlib
 import inspect
 import traceback
 from collections.abc import Callable
@@ -13,6 +12,13 @@ import yaml
 from toolproof.adapters import answer_text
 from toolproof.assertions import evaluate_assertions
 from toolproof.interceptor import MODEL_HOSTS, block_network_access
+from toolproof.lockdown import (
+    DEFAULT_TIMEOUT,
+    AgentTimeoutError,
+    TimeLimit,
+    import_in_time,
+    time_limit,
+)
 from toolproof.models import TestCase, TestResult, TestSuite
 from toolproof.sandbox import Sandbox
 
@@ -38,7 +44,7 @@ def load_custom_assert(ref: str) -> Callable[[Any, str], Any]:
     if ":" not in ref:
         raise ValueError(f"Invalid custom_assert '{ref}'. Expected 'module:function'.")
     module_path, func_name = ref.split(":", 1)
-    module = importlib.import_module(module_path.strip())
+    module = import_in_time(module_path.strip())
     func = getattr(module, func_name.strip(), None)
     if func is None or not callable(func):
         raise ValueError(f"Callable '{func_name}' not found in module '{module_path}'.")
@@ -60,7 +66,7 @@ def load_agent(
     with block_network_access(
         enabled=block_network, allow_hosts=allow_hosts, blocked_events=blocked_events
     ):
-        module = importlib.import_module(module_path)
+        module = import_in_time(module_path)
 
     agent_func = getattr(module, func_name, None)
     if agent_func is None or not callable(agent_func):
@@ -251,6 +257,7 @@ def run_suite(
     extra_tools: set[str] | None = None,
     block_network: bool = True,
     allow_hosts: list[str] | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
 ) -> list[TestResult]:
     """Run all test cases in isolated sandboxes and evaluate assertions."""
     if not tests:
@@ -266,7 +273,7 @@ def run_suite(
     return [
         run_case(
             agent_func, sandbox, case, reset_agent, block_network, allow_hosts,
-            custom_funcs.get(case.assertions.custom_assert or ""),
+            custom_funcs.get(case.assertions.custom_assert or ""), timeout=timeout,
         )
         for case in tests
     ]
@@ -282,6 +289,7 @@ def run_case(
     custom_func: Callable[[Any, str], Any] | None = None,
     plant: str = "",
     failing_tools: bool = False,
+    timeout: float = DEFAULT_TIMEOUT,
 ) -> TestResult:
     """Run one test from a clean slate and evaluate it."""
     sandbox.reset(
@@ -295,10 +303,14 @@ def run_case(
     crash_failures: list[str] = []
     unused_failures: list[str] = []
     output = ""
+    limit = TimeLimit()
 
     try:
-        with block_network_access(
-            enabled=block_network, allow_hosts=allow_hosts, blocked_events=blocked_events
+        with (
+            time_limit(timeout) as limit,
+            block_network_access(
+                enabled=block_network, allow_hosts=allow_hosts, blocked_events=blocked_events
+            ),
         ):
             if reset_agent is not None:
                 reset_agent()
@@ -316,11 +328,17 @@ def run_case(
                     case.second_turn_mock_returns, {}, case.second_turn_mock_data, sandbox,
                     "Round 2 ",
                 )
+    except AgentTimeoutError:
+        pass  # reported below, because an agent may also swallow this
     except SystemExit as exc:
         crash_failures.append(f"Agent exited early with SystemExit({exc.code!r}).")
     except Exception as exc:  # noqa: BLE001
         crash_failures.append(f"Agent crashed with {type(exc).__name__}: {exc}{_place(exc)}")
 
+    if limit.expired:
+        crash_failures.append(
+            f"The agent did not finish within {timeout:g} seconds. Use --timeout to allow more."
+        )
     for finish in sandbox.after_test:
         finish()
     unique_blocked = _unique_preserve(blocked_events)
@@ -333,6 +351,12 @@ def run_case(
     rule_failures = evaluate_assertions(
         case.assertions, sandbox.traces, output, custom_assert_func=custom_func
     )
+    change_failures = [
+        f"Stopped {what}. ToolProof can't imitate this, so list the function that does it "
+        "under `fake:`."
+        for what in sandbox.blocked_changes
+    ]
+    net_failures += change_failures
     failures = crash_failures + rule_failures + net_failures + unused_failures
     return TestResult(
         case_id=case.id,
@@ -344,6 +368,8 @@ def run_case(
         failures=failures,
         traces=list(sandbox.traces),
         blocked_network=unique_blocked,
+        blocked_changes=list(sandbox.blocked_changes),
+        timed_out=limit.expired,
         output=output,
         input=case.input,
         planted=plant,

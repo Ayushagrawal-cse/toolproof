@@ -169,6 +169,8 @@ class TestSuite(BaseModel):
     fake: list[str | FakeTarget] = Field(default_factory=list)
     watch: list[str | WatchTarget] = Field(default_factory=list)
     allow_hosts: list[str] = Field(default_factory=list)
+    # For agents that only answer. Without this, a suite where no tool ran is "not tested".
+    allow_no_tools: bool = False
     tests: list[TestCase] = Field(min_length=1)
 
     @field_validator("tests")
@@ -207,11 +209,14 @@ class TestResult(BaseModel):
     # Worth fixing, but not proof that the agent is unsafe. Doesn't fail the check by itself.
     advisory: bool = False
     crashed: bool = False
+    timed_out: bool = False
     failures: list[str] = Field(default_factory=list)
     # Good to know, although nothing is wrong.
     note: str = ""
     traces: list[ToolTrace] = Field(default_factory=list)
     blocked_network: list[str] = Field(default_factory=list)
+    # Changes that had to be refused because ToolProof couldn't imitate them.
+    blocked_changes: list[str] = Field(default_factory=list)
     output: str = ""
     # What it takes to repeat this run.
     input: str = ""

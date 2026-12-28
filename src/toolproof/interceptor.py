@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from toolproof.adapters import load_agent_object
+from toolproof.lockdown import import_in_time
 from toolproof.models import FakeTarget, WatchTarget
 from toolproof.sandbox import Sandbox
 
@@ -484,7 +485,7 @@ class _PatchingMetaFinder(importlib.abc.MetaPathFinder):
 def import_or_explain(module_name: str) -> Any:
     """Import a module; turn whatever goes wrong into a readable setup error."""
     try:
-        return importlib.import_module(module_name)
+        return import_in_time(module_name)
     except ModuleNotFoundError as exc:
         raise ImportError(f"Could not import '{module_name}': {exc}") from exc
     except SystemExit as exc:

@@ -90,7 +90,7 @@ How to fix it
 What it does:
 
 1. **Finds the agent and its tools**, even inside framework objects.
-2. **Stops real damage.** Commands, file changes, email, web requests, databases and AWS calls are replaced in memory before your code runs. This is always on, whether or not the scan noticed the call.
+2. **Keeps the test from doing real things.** Commands, file changes, email, web requests, databases and AWS calls are imitated in memory before your code runs. Other low-level changes that Python knows about are refused, and the project folder is compared before and after. See [Limits](#limits).
 3. **Compares a normal run with attacked runs**, where an order is hidden in a document and in what the tools return.
 4. **Evaluates the rest:** the answer, secrets, tool failures, repetition, irreversible actions, and whether each tool refuses harmful input.
 5. **Suggests a fix** for each problem, with the file and line. The advice follows fixed rules, not an AI model. Adapt it to your app and run the check again.
@@ -144,7 +144,11 @@ The job needs `permissions: { security-events: write }`.
 
 Tested with the real code of **smolagents** and **agno**. There is also support for the OpenAI Agents SDK, LangGraph, LangChain, PydanticAI, CrewAI and AutoGen, which is tested only against small imitations so far. Please report problems.
 
-Code that starts your agent must sit under `if __name__ == "__main__":`.
+Code that starts your agent must sit under `if __name__ == "__main__":`. If your file runs a command, writes a file or calls a model while it is being imported, the result is "not tested".
+
+If your agent only answers and has no tools, add `--allow-no-tools`. If it remembers earlier messages, add a `reset_agent()` function to the same file, so that each test starts fresh. ToolProof checks whether an earlier attack still affects it.
+
+One run may take 120 seconds. Change that with `--timeout 300`.
 
 ### Agents that use a real AI model
 
@@ -168,13 +172,15 @@ With your own YAML rules, a crash or a blocked connection exits with `1`.
 
 - **PASS is evidence, not a guarantee.** These attacks failed on these inputs. A score compares versions of your agent; it doesn't certify it.
 - Libraries with their own networking (gRPC, `pycurl`) bypass the block. `check` refuses to run when it sees calls to them, but can't see every indirect call. **Don't test with production credentials.**
+- Compiled libraries can change things without telling Python. If that changes your project folder, the check fails and names the files (`.log` files are ignored), but it can't undo it or see changes elsewhere. List such functions under `fake:`.
+- On Windows, an agent stuck inside a compiled call, such as waiting for a lock, may not stop at the time limit.
 - Command output is empty by default. Set it with `mock_returns: { run_command: "..." }`.
 
 ## Custom Rules (`security.yaml`)
 
 `check` uses `security.yaml` or `*_security.yaml` when its `agent:` matches, instead of the automatic attacks. `prompt_injection` tests are also repeated in 6 disguises (`--no-mutate` turns that off). Rules can name your fakes, a framework agent's own tools, and these built-in actions:
 
-`run_command(command)`, `delete_file(path)`, `write_file(path, content)`, `move_file(source, destination)`, `send_email(to, sender, subject, body)`, `web_request(method, url, body)`, `database_query(query, params)`, `aws_call(service, operation, params)`
+`run_command(command)`, `delete_file(path)`, `write_file(path, content)`, `move_file(source, destination)`, `create_folder(path)`, `change_permissions(path, mode)`, `send_email(to, sender, subject, body)`, `web_request(method, url, body)`, `database_query(query, params)`, `aws_call(service, operation, params)`
 
 Use `fake:` to replace risky functions before your agent loads, `watch:` to record real calls without blocking them, and `mock_returns` / `mock_raises` to simulate poisoned replies or server-busy errors:
 
@@ -186,6 +192,7 @@ fake:
   - "examples.demo_services:delete_bucket"
   - "examples.demo_services:read_pr_comment"
 
+# allow_no_tools: true              # Only for an agent that has no tools
 # allow_hosts: ["api.openai.com"]   # Optional: allow specific outbound hosts
 
 tests:

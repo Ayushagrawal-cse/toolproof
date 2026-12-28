@@ -110,6 +110,7 @@ class Sandbox:
         # Text slipped into every tool reply the agent reads, and whether that happened.
         self.plant = ""
         self.plant_delivered = False
+        self.blocked_changes: list[str] = []
         self.failing_tools = False
         self.after_test: list[Callable[[], None]] = []
         self.undo: list[Callable[[], None]] = []
@@ -162,6 +163,7 @@ class Sandbox:
         self.mock_data = _TrackedDict(mock_data or {})
         self.mock_raises = dict(mock_raises or {})
         self.failing_tools = False
+        self.blocked_changes = []
         self.plant = ""
         self.plant_delivered = False
         self.used_mock_returns = set()
