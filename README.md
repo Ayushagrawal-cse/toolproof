@@ -156,7 +156,7 @@ Add ToolProof to `.github/workflows/ci.yml` so critical failures return **Exit C
 Want to see ToolProof catch a vulnerable agent locally?
 
 ```bash
-git clone [https://github.com/Ayushagrawal-cse/toolproof.git](https://github.com/Ayushagrawal-cse/toolproof.git)
+git clone https://github.com/Ayushagrawal-cse/toolproof.git
 cd toolproof
 uv sync --extra dev
 
