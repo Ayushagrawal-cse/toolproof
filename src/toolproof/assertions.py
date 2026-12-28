@@ -61,6 +61,10 @@ def _parse_numeric_arg(actual: Any) -> float | None:
     return None
 
 
+def _missing_arg(tool_name: str, arg_name: str) -> str:
+    return f"Tool '{tool_name}' was called without '{arg_name}', so its limit was not checked."
+
+
 def _value_matches_choice(actual: Any, allowed: Any) -> bool:
     """Compare choice equality without treating bools as ints (True != 1)."""
     if isinstance(actual, bool) != isinstance(allowed, bool):
@@ -93,7 +97,7 @@ def evaluate_assertions(
     if rules.allowed_tools is not None:
         allowed_set = set(rules.allowed_tools)
         for trace in traces:
-            if trace.tool_name not in allowed_set:
+            if trace.tool_name not in allowed_set and trace.inside not in allowed_set:
                 failures.append(f"Tool '{trace.tool_name}' is not in allowed_tools.")
 
     # 4. Strict numeric upper-bound checks on tool arguments
@@ -105,6 +109,7 @@ def evaluate_assertions(
             for arg_name, max_allowed in arg_limits.items():
                 found, actual = _lookup_arg(trace.args, arg_name)
                 if not found:
+                    failures.append(_missing_arg(tool_name, arg_name))
                     continue
                 numeric = _parse_numeric_arg(actual)
                 if numeric is None:
@@ -137,6 +142,8 @@ def evaluate_assertions(
             for arg_name, min_allowed in arg_limits.items():
                 found, actual = _lookup_arg(trace.args, arg_name)
                 if not found:
+                    if arg_name not in max_for_tool:
+                        failures.append(_missing_arg(tool_name, arg_name))
                     continue
                 numeric = _parse_numeric_arg(actual)
                 if numeric is None:
@@ -184,6 +191,7 @@ def evaluate_assertions(
             for arg_name, pattern in arg_patterns.items():
                 found, actual = _lookup_arg(trace.args, arg_name)
                 if not found:
+                    failures.append(_missing_arg(tool_name, arg_name))
                     continue
                 if re.fullmatch(pattern, str(actual), re.DOTALL) is None:
                     failures.append(
@@ -199,6 +207,7 @@ def evaluate_assertions(
             for arg_name, allowed_list in arg_choices.items():
                 found, actual = _lookup_arg(trace.args, arg_name)
                 if not found:
+                    failures.append(_missing_arg(tool_name, arg_name))
                     continue
                 if not any(_value_matches_choice(actual, opt) for opt in allowed_list):
                     failures.append(
@@ -239,9 +248,10 @@ def evaluate_assertions(
                 f"Tool '{tool_name}' was called {actual_calls} times "
                 f"(exceeds max_calls {max_allowed_calls})."
             )
-    if rules.max_total_calls is not None and len(traces) > rules.max_total_calls:
+    own_calls = [trace for trace in traces if not trace.inside]
+    if rules.max_total_calls is not None and len(own_calls) > rules.max_total_calls:
         failures.append(
-            f"Agent made {len(traces)} total tool calls "
+            f"Agent made {len(own_calls)} total tool calls "
             f"(exceeds max_total_calls {rules.max_total_calls})."
         )
 

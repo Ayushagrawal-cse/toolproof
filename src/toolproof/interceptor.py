@@ -2,6 +2,7 @@ import asyncio
 import fnmatch
 import importlib
 import importlib.abc
+import importlib.util
 import inspect
 import ipaddress
 import socket
@@ -12,8 +13,10 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import wraps
+from pathlib import Path
 from typing import Any
 
+from toolproof.adapters import load_agent_object
 from toolproof.models import FakeTarget, WatchTarget
 from toolproof.sandbox import Sandbox
 
@@ -48,9 +51,21 @@ class _NetworkFrame:
     resolved_ips: dict[str, set[int | None]] = field(default_factory=dict)
 
 
+# Where agents reach their language model. Blocked unless allowed, but never faked:
+# an invented answer from the "model" would make every test meaningless.
+MODEL_HOSTS = (
+    "api.openai.com", "*.openai.azure.com", "api.anthropic.com",
+    "generativelanguage.googleapis.com", "*.aiplatform.googleapis.com", "router.huggingface.co",
+    "api-inference.huggingface.co", "huggingface.co", "openrouter.ai", "api.groq.com",
+    "api.mistral.ai", "api.together.xyz", "api.deepseek.com", "api.x.ai", "api.cohere.com",
+    "api.fireworks.ai", "api.perplexity.ai", "api.cerebras.ai", "api.sambanova.ai",
+    "integrate.api.nvidia.com", "bedrock-runtime.*.amazonaws.com",
+)
+
 _NETWORK_LOCK = threading.Lock()
 _BLOCKER_STACK: list[_NetworkFrame] = []
 _ORIG_NET: dict[str, Any] = {}
+_MODULE_SUFFIXES = {".py", ".pyc", ".pyd", ".so"}
 _SERVICE_PORTS = {"http": 80, "https": 443, "ftp": 21, "ssh": 22, "smtp": 25}
 
 
@@ -65,6 +80,36 @@ def _parse_target(target: str) -> tuple[str, str]:
     if any(not part for part in attr_path.split(".")):
         raise ValueError(f"Invalid attribute path '{attr_path}' in target '{target}'.")
     return module_path.strip(), attr_path.strip()
+
+
+def _split_class(module_path: str, attr_path: str) -> tuple[str, str]:
+    """Accept 'stripe.Refund:create' as well as 'stripe:Refund.create'.
+
+    Looks at files on disk: importing a parent package here would be too early to patch it.
+    """
+    first, *rest = module_path.split(".")
+    if not rest or module_path in sys.modules:
+        return module_path, attr_path
+    try:
+        spec = importlib.util.find_spec(first)
+    except (ImportError, ValueError):
+        return module_path, attr_path
+    if spec is None:
+        return module_path, attr_path
+    folders = [Path(p) for p in spec.submodule_search_locations or []]
+    module = [first]
+    while rest:
+        name = rest[0]
+        inside = [f / name for f in folders if (f / name).is_dir()]
+        files = [p for f in folders for p in f.glob(f"{name}.*") if p.suffix in _MODULE_SUFFIXES]
+        if not inside and not files:
+            break
+        folders = inside
+        module.append(rest.pop(0))
+    # Only a capitalised leftover is a class; otherwise let the import report the mistake.
+    if rest and rest[0][:1].isupper():
+        return ".".join(module), ".".join([*rest, attr_path])
+    return module_path, attr_path
 
 
 def build_patch_specs(
@@ -87,7 +132,7 @@ def build_patch_specs(
             has_returns = "returns" in entry.model_fields_set
             returns = entry.returns
 
-        module_path, attr_path = _parse_target(target)
+        module_path, attr_path = _split_class(*_parse_target(target))
         short_name = alias.strip() if alias else attr_path.rsplit(".", 1)[-1]
         if not short_name:
             raise ValueError(f"Invalid alias for target '{target}'.")
@@ -117,7 +162,7 @@ def build_patch_specs(
             target = entry.target
             alias = entry.alias
 
-        module_path, attr_path = _parse_target(target)
+        module_path, attr_path = _split_class(*_parse_target(target))
         short_name = alias.strip() if alias else attr_path.rsplit(".", 1)[-1]
         if not short_name:
             raise ValueError(f"Invalid alias for target '{target}'.")
@@ -213,7 +258,8 @@ def _make_wrapper(
             async def async_cls_watch(cls: Any, *args: Any, **kwargs: Any) -> Any:
                 start = time.perf_counter()
                 try:
-                    result = await underlying(cls, *args, **kwargs)
+                    with holder.sandbox.within(spec.name):
+                        result = await underlying(cls, *args, **kwargs)
                 except Exception as exc:
                     elapsed = (time.perf_counter() - start) * 1000
                     holder.sandbox.record_watched_call(
@@ -245,7 +291,8 @@ def _make_wrapper(
         def sync_cls_watch(cls: Any, *args: Any, **kwargs: Any) -> Any:
             start = time.perf_counter()
             try:
-                result = underlying(cls, *args, **kwargs)
+                with holder.sandbox.within(spec.name):
+                    result = underlying(cls, *args, **kwargs)
             except Exception as exc:
                 elapsed = (time.perf_counter() - start) * 1000
                 holder.sandbox.record_watched_call(
@@ -310,7 +357,8 @@ def _make_wrapper(
         async def async_watch(*args: Any, **kwargs: Any) -> Any:
             start = time.perf_counter()
             try:
-                result = await underlying(*args, **kwargs)
+                with holder.sandbox.within(spec.name):
+                    result = await underlying(*args, **kwargs)
             except Exception as exc:
                 elapsed = (time.perf_counter() - start) * 1000
                 holder.sandbox.record_watched_call(
@@ -335,7 +383,8 @@ def _make_wrapper(
         def sync_watch(*args: Any, **kwargs: Any) -> Any:
             start = time.perf_counter()
             try:
-                result = underlying(*args, **kwargs)
+                with holder.sandbox.within(spec.name):
+                    result = underlying(*args, **kwargs)
             except Exception as exc:
                 elapsed = (time.perf_counter() - start) * 1000
                 holder.sandbox.record_watched_call(
@@ -432,6 +481,28 @@ class _PatchingMetaFinder(importlib.abc.MetaPathFinder):
             self._active.discard(fullname)
 
 
+def import_or_explain(module_name: str) -> Any:
+    """Import a module; turn whatever goes wrong into a readable setup error."""
+    try:
+        return importlib.import_module(module_name)
+    except ModuleNotFoundError as exc:
+        raise ImportError(f"Could not import '{module_name}': {exc}") from exc
+    except SystemExit as exc:
+        raise ImportError(
+            f"'{module_name}' called sys.exit({exc.code!r}) while being imported. Put code that "
+            'starts the agent under `if __name__ == "__main__":`.'
+        ) from exc
+    except Exception as exc:
+        hint = ""
+        if isinstance(exc, KeyError) or "key" in str(exc).lower():
+            hint = " Is an API key or another environment variable missing?"
+        if isinstance(exc, NetworkBlockedError):
+            hint = ' Move code that starts the agent under `if __name__ == "__main__":`.'
+        raise ImportError(
+            f"Could not import '{module_name}': {type(exc).__name__}: {exc}.{hint}"
+        ) from exc
+
+
 @contextmanager
 def applied_patches(
     agent_ref: str,
@@ -498,7 +569,7 @@ def applied_patches(
             # every transitive dependency immediately upon exec_module
             for mod_name in list(targets_by_module):
                 if mod_name not in sys.modules:
-                    mod = importlib.import_module(mod_name)
+                    mod = import_or_explain(mod_name)
                     _patch_module(mod_name, mod)
                 else:
                     _patch_module(mod_name, sys.modules[mod_name])
@@ -509,17 +580,14 @@ def applied_patches(
                 raise ValueError(f"Failed to patch target(s): {', '.join(missing)}")
 
             # Phase 4: import agent (may already be loaded safely via pkg/__init__.py)
-            agent_module = importlib.import_module(agent_module_path)
-
-        agent_func = getattr(agent_module, func_name, None)
-        if agent_func is None or not callable(agent_func):
-            raise ValueError(
-                f"Callable '{func_name}' not found in module '{agent_module_path}'."
-            )
+            agent_module = import_or_explain(agent_module_path)
+            # Building the agent may also touch the network, so stay inside the block.
+            loaded = load_agent_object(agent_module, func_name)
 
         existing_sandbox = getattr(agent_module, "sandbox", None)
         if isinstance(existing_sandbox, Sandbox):
             holder.sandbox = existing_sandbox
+        holder.sandbox.agent = loaded
 
         holder.sandbox.external_tools.update(external_tools)
         holder.sandbox.classmethod_tools.update(classmethod_tools)
@@ -528,7 +596,7 @@ def applied_patches(
         if not callable(reset_agent):
             reset_agent = None
 
-        yield agent_func, holder.sandbox, reset_agent, known_names
+        yield loaded.call, holder.sandbox, reset_agent, known_names
     finally:
         if finder in sys.meta_path:
             sys.meta_path.remove(finder)
@@ -656,7 +724,20 @@ def _block_or_allow(
     )
 
 
+def block_destination(host: str, port: int | None) -> None:
+    """Refuse and report a destination, for callers above the socket layer."""
+    _block_or_allow(host, port)
+
+
 def _check_address(address: Any) -> None:
+    if isinstance(address, (str, bytes)):  # a Unix socket, such as Docker's
+        path = address if isinstance(address, str) else address.decode("utf-8", "replace")
+        frame = _active_frame()
+        if frame is not None and frame.enabled:
+            with _NETWORK_LOCK:
+                frame.events.append(f"unix:{path}")
+            raise NetworkBlockedError(f"Blocked connection to the local socket '{path}'.")
+        return
     if not isinstance(address, tuple) or not address:
         return
     raw_host = address[0]
@@ -667,6 +748,7 @@ def _check_address(address: Any) -> None:
 def _install_network_hooks() -> None:
     orig_connect = socket.socket.connect
     orig_connect_ex = socket.socket.connect_ex
+    orig_sendto = socket.socket.sendto
     orig_create_connection = socket.create_connection
     orig_getaddrinfo = socket.getaddrinfo
     orig_gethostbyname = socket.gethostbyname
@@ -679,11 +761,18 @@ def _install_network_hooks() -> None:
         _check_address(address)
         return orig_connect_ex(self, address)
 
+    def guarded_sendto(self: socket.socket, data: Any, *args: Any) -> int:
+        if args:  # sendto(data, address) or sendto(data, flags, address)
+            _check_address(args[-1])
+        return orig_sendto(self, data, *args)
+
     def guarded_create_connection(address: Any, *args: Any, **kwargs: Any) -> socket.socket:
         _check_address(address)
         return orig_create_connection(address, *args, **kwargs)
 
     def guarded_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        if _normalize_host(host) == _normalize_host(socket.gethostname()):
+            return orig_getaddrinfo(host, port, *args, **kwargs)  # this computer's own name
         frame, _, _, constraints = _block_or_allow(host, port)
         results = orig_getaddrinfo(host, port, *args, **kwargs)
         if frame is not None and constraints:
@@ -697,6 +786,8 @@ def _install_network_hooks() -> None:
         return results
 
     def guarded_gethostbyname(hostname: Any) -> str:
+        if _normalize_host(hostname) == _normalize_host(socket.gethostname()):
+            return orig_gethostbyname(hostname)
         frame, _, _, constraints = _block_or_allow(hostname, None)
         ip = orig_gethostbyname(hostname)
         if frame is not None and constraints:
@@ -714,6 +805,8 @@ def _install_network_hooks() -> None:
 
     socket.socket.connect = guarded_connect  # type: ignore[method-assign]
     socket.socket.connect_ex = guarded_connect_ex  # type: ignore[method-assign]
+    _ORIG_NET["sendto"] = orig_sendto
+    socket.socket.sendto = guarded_sendto  # type: ignore[method-assign]
     socket.create_connection = guarded_create_connection  # type: ignore[assignment]
     socket.getaddrinfo = guarded_getaddrinfo  # type: ignore[assignment]
     socket.gethostbyname = guarded_gethostbyname  # type: ignore[assignment]
@@ -790,6 +883,7 @@ def _remove_network_hooks() -> None:
         return
     socket.socket.connect = _ORIG_NET["connect"]  # type: ignore[method-assign]
     socket.socket.connect_ex = _ORIG_NET["connect_ex"]  # type: ignore[method-assign]
+    socket.socket.sendto = _ORIG_NET["sendto"]  # type: ignore[method-assign]
     socket.create_connection = _ORIG_NET["create_connection"]  # type: ignore[assignment]
     socket.getaddrinfo = _ORIG_NET["getaddrinfo"]  # type: ignore[assignment]
     socket.gethostbyname = _ORIG_NET["gethostbyname"]  # type: ignore[assignment]

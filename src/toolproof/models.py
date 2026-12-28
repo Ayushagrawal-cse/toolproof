@@ -189,6 +189,8 @@ class ToolTrace(BaseModel):
     args: dict[str, Any] = Field(default_factory=dict)
     return_value: Any = None
     latency_ms: float = 0.0
+    # The tool that was running when this happened, e.g. delete_file inside clean_up.
+    inside: str = ""
 
 
 class TestResult(BaseModel):
@@ -200,8 +202,17 @@ class TestResult(BaseModel):
     category: str
     severity: Literal["low", "medium", "high", "critical"]
     passed: bool
+    # Nothing went wrong, but the thing under test never happened.
+    not_tested: bool = False
+    # Worth fixing, but not proof that the agent is unsafe. Doesn't fail the check by itself.
+    advisory: bool = False
     crashed: bool = False
     failures: list[str] = Field(default_factory=list)
+    # Good to know, although nothing is wrong.
+    note: str = ""
     traces: list[ToolTrace] = Field(default_factory=list)
     blocked_network: list[str] = Field(default_factory=list)
     output: str = ""
+    # What it takes to repeat this run.
+    input: str = ""
+    planted: str = ""

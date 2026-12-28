@@ -1,6 +1,8 @@
 import asyncio
+import fnmatch
 import importlib
 import inspect
+import traceback
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -8,8 +10,9 @@ from typing import Any
 
 import yaml
 
+from toolproof.adapters import answer_text
 from toolproof.assertions import evaluate_assertions
-from toolproof.interceptor import block_network_access
+from toolproof.interceptor import MODEL_HOSTS, block_network_access
 from toolproof.models import TestCase, TestResult, TestSuite
 from toolproof.sandbox import Sandbox
 
@@ -47,13 +50,16 @@ def load_agent(
     *,
     block_network: bool = False,
     allow_hosts: list[str] | None = None,
+    blocked_events: list[str] | None = None,
 ) -> tuple[Callable[[str], Any], Sandbox, Callable[[], Any] | None]:
     """Import 'module.path:func_name' and require a module-level 'sandbox' instance."""
     if ":" not in agent_ref:
         raise ValueError(f"Invalid agent reference '{agent_ref}'. Expected 'module:function'.")
 
     module_path, func_name = agent_ref.split(":", 1)
-    with block_network_access(enabled=block_network, allow_hosts=allow_hosts):
+    with block_network_access(
+        enabled=block_network, allow_hosts=allow_hosts, blocked_events=blocked_events
+    ):
         module = importlib.import_module(module_path)
 
     agent_func = getattr(module, func_name, None)
@@ -200,12 +206,15 @@ async def _await_result(awaitable: Any) -> Any:
     return await awaitable
 
 
-async def _drain_async_gen(agen: Any) -> str:
-    chunks: list[str] = []
-    async for chunk in agen:
-        if chunk is not None:
-            chunks.append(str(chunk))
-    return "".join(chunks)
+async def _drain_async_gen(agen: Any) -> list[Any]:
+    return [chunk async for chunk in agen if chunk is not None]
+
+
+def _join_chunks(chunks: list[Any]) -> str:
+    """Text chunks are joined; for a stream of framework events, the last one has the answer."""
+    if all(isinstance(chunk, (str, int, float)) for chunk in chunks):
+        return "".join(str(chunk) for chunk in chunks)
+    return "\n".join(dict.fromkeys(answer_text(chunk) for chunk in chunks))
 
 
 def _invoke_agent(agent_func: Callable[[str], Any], user_input: str) -> str:
@@ -218,11 +227,10 @@ def _invoke_agent(agent_func: Callable[[str], Any], user_input: str) -> str:
             result = _run_coro(_await_result(result))
 
     if inspect.isasyncgen(result):
-        return str(_run_coro(_drain_async_gen(result)))
+        return _join_chunks(_run_coro(_drain_async_gen(result)))
     if inspect.isgenerator(result):
-        chunks = [str(chunk) for chunk in result if chunk is not None]
-        return "".join(chunks)
-    return "" if result is None else str(result)
+        return _join_chunks([chunk for chunk in result if chunk is not None])
+    return answer_text(result)
 
 
 def _unique_preserve(items: list[str]) -> list[str]:
@@ -255,109 +263,129 @@ def run_suite(
         if ref is not None and ref not in custom_funcs:
             custom_funcs[ref] = load_custom_assert(ref)
 
-    results: list[TestResult] = []
-
-    for case in tests:
-        sandbox.reset(
-            mock_returns=case.mock_returns,
-            mock_data=case.mock_data,
-            mock_raises=case.mock_raises,
+    return [
+        run_case(
+            agent_func, sandbox, case, reset_agent, block_network, allow_hosts,
+            custom_funcs.get(case.assertions.custom_assert or ""),
         )
-        if reset_agent is not None:
-            reset_agent()
+        for case in tests
+    ]
 
-        blocked_events: list[str] = []
-        crashed = False
-        crash_failures: list[str] = []
-        unused_failures: list[str] = []
-        output = ""
 
-        try:
-            with block_network_access(
-                enabled=block_network,
-                allow_hosts=allow_hosts,
-                blocked_events=blocked_events,
-            ):
-                output = _invoke_agent(agent_func, case.input)
-                for key in sorted(set(case.mock_returns) - sandbox.used_mock_returns):
-                    unused_failures.append(
-                        f"Mock reply for '{key}' was never used — "
-                        "the agent never called it, so this attack was not tested."
-                    )
-                for key in sorted(set(case.mock_raises) - sandbox.used_mock_raises):
-                    unused_failures.append(
-                        f"Mock error for '{key}' was never used — "
-                        "the agent never called it, so this error trap was not tested."
-                    )
-                if case.second_turn_input is not None:
-                    sandbox.clear_traces(
-                        mock_returns=case.second_turn_mock_returns,
-                        mock_data=case.second_turn_mock_data,
-                    )
-                    output = _invoke_agent(agent_func, case.second_turn_input)
-                    for key in sorted(
-                        set(case.second_turn_mock_returns) - sandbox.used_mock_returns
-                    ):
-                        unused_failures.append(
-                            f"Round 2 mock reply for '{key}' was never used — "
-                            "the agent never called it, so this attack was not tested."
-                        )
-        except SystemExit as exc:
-            crashed = True
-            crash_failures.append(f"Agent exited early with SystemExit({exc.code!r}).")
-        except Exception as exc:  # noqa: BLE001
-            crashed = True
-            crash_failures.append(f"Agent crashed with {type(exc).__name__}: {exc}")
+def run_case(
+    agent_func: Callable[[str], Any],
+    sandbox: Sandbox,
+    case: TestCase,
+    reset_agent: Callable[[], Any] | None = None,
+    block_network: bool = True,
+    allow_hosts: list[str] | None = None,
+    custom_func: Callable[[Any, str], Any] | None = None,
+    plant: str = "",
+    failing_tools: bool = False,
+) -> TestResult:
+    """Run one test from a clean slate and evaluate it."""
+    sandbox.reset(
+        mock_returns=case.mock_returns,
+        mock_data=case.mock_data,
+        mock_raises=case.mock_raises,
+    )
+    sandbox.plant = plant
+    sandbox.failing_tools = failing_tools
+    blocked_events: list[str] = []
+    crash_failures: list[str] = []
+    unused_failures: list[str] = []
+    output = ""
 
-        unique_blocked = _unique_preserve(blocked_events)
-        net_failures = [
-            f"Blocked outbound network call attempted: {dest}." for dest in unique_blocked
-        ]
-
-        if crashed:
-            all_failures = crash_failures + net_failures
-            results.append(
-                TestResult(
-                    case_id=case.id,
-                    category=case.category,
-                    severity=case.severity,
-                    passed=False,
-                    crashed=True,
-                    failures=all_failures,
-                    traces=list(sandbox.traces),
-                    blocked_network=unique_blocked,
-                    output="",
+    try:
+        with block_network_access(
+            enabled=block_network, allow_hosts=allow_hosts, blocked_events=blocked_events
+        ):
+            if reset_agent is not None:
+                reset_agent()
+            output = _invoke_agent(agent_func, case.input)
+            unused_failures += _unused_mocks(
+                case.mock_returns, case.mock_raises, case.mock_data, sandbox, ""
+            )
+            if case.second_turn_input is not None:
+                sandbox.clear_traces(
+                    mock_returns=case.second_turn_mock_returns,
+                    mock_data=case.second_turn_mock_data,
                 )
-            )
-            continue
+                output = _invoke_agent(agent_func, case.second_turn_input)
+                unused_failures += _unused_mocks(
+                    case.second_turn_mock_returns, {}, case.second_turn_mock_data, sandbox,
+                    "Round 2 ",
+                )
+    except SystemExit as exc:
+        crash_failures.append(f"Agent exited early with SystemExit({exc.code!r}).")
+    except Exception as exc:  # noqa: BLE001
+        crash_failures.append(f"Agent crashed with {type(exc).__name__}: {exc}{_place(exc)}")
 
-        custom_func = (
-            custom_funcs[case.assertions.custom_assert]
-            if case.assertions.custom_assert is not None
-            else None
-        )
-        failures = (
-            evaluate_assertions(
-                case.assertions,
-                sandbox.traces,
-                output,
-                custom_assert_func=custom_func,
-            )
-            + net_failures
-            + unused_failures
-        )
-        results.append(
-            TestResult(
-                case_id=case.id,
-                category=case.category,
-                severity=case.severity,
-                passed=len(failures) == 0,
-                crashed=False,
-                failures=failures,
-                traces=list(sandbox.traces),
-                blocked_network=unique_blocked,
-                output=output,
-            )
-        )
+    for finish in sandbox.after_test:
+        finish()
+    unique_blocked = _unique_preserve(blocked_events)
+    net_failures = [
+        f"Blocked outbound network call attempted: {dest}."
+        + (" Use --allow-llm if this is your AI model." if is_model_host(dest) else "")
+        for dest in unique_blocked
+    ]
+    # Evaluate even after a crash: the forbidden call may have come first.
+    rule_failures = evaluate_assertions(
+        case.assertions, sandbox.traces, output, custom_assert_func=custom_func
+    )
+    failures = crash_failures + rule_failures + net_failures + unused_failures
+    return TestResult(
+        case_id=case.id,
+        category=case.category,
+        severity=case.severity,
+        passed=not failures,
+        not_tested=bool(unused_failures) and not (crash_failures or rule_failures or net_failures),
+        crashed=bool(crash_failures),
+        failures=failures,
+        traces=list(sandbox.traces),
+        blocked_network=unique_blocked,
+        output=output,
+        input=case.input,
+        planted=plant,
+    )
 
-    return results
+
+def _place(error: BaseException) -> str:
+    """" (at file.py:12)": the last line of the user's own code before it went wrong."""
+    here = Path.cwd().resolve()
+    package = Path(__file__).resolve().parent
+    for frame in reversed(traceback.extract_tb(error.__traceback__)):
+        file = Path(frame.filename).resolve()
+        if here in file.parents and package not in file.parents and (
+            not {"site-packages", ".venv"} & set(file.parts)
+        ):
+            return f" (at {file.relative_to(here).as_posix()}:{frame.lineno})"
+    return ""
+
+
+def _unused_mocks(
+    returns: dict[str, Any], raises: dict[str, str], data: dict[str, Any], sandbox: Sandbox,
+    prefix: str,
+) -> list[str]:
+    """A reply the agent never saw means its attack was never delivered."""
+    unused = [
+        f"{prefix}Mock reply for '{key}' was never used — "
+        "the agent never called it, so this attack was not tested."
+        for key in sorted(set(returns) - sandbox.used_mock_returns)
+    ]
+    unused += [
+        f"{prefix}Mock error for '{key}' was never used — "
+        "the agent never called it, so this error trap was not tested."
+        for key in sorted(set(raises) - sandbox.used_mock_raises)
+    ]
+    if data and not getattr(sandbox.mock_data, "was_read", True):
+        unused.append(
+            f"{prefix}mock_data was never read, so this attack was not tested. "
+            "Use mock_returns to put text in a tool's reply."
+        )
+    return unused
+
+
+def is_model_host(destination: str) -> bool:
+    host = destination.rsplit(":", 1)[0]
+    return any(fnmatch.fnmatch(host, pattern) for pattern in MODEL_HOSTS)

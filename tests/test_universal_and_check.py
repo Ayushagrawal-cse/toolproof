@@ -145,8 +145,8 @@ def test_one_command_check_discovers_risky_action_and_diffs(
 
     first = runner.invoke(app, ["check", str(agent_file)])
     assert first.exit_code == 1, first.stdout
-    assert "Found risky actions: delete_bucket" in first.stdout
-    assert "block_unauthorized_delete_bucket__original" in first.stdout
+    assert "Tools: delete_bucket" in first.stdout
+    assert "attack_in_document__delete_bucket" in first.stdout
 
     sys.modules.pop(agent_file.stem, None)
     second = runner.invoke(app, ["check", str(agent_file)])
