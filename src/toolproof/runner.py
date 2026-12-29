@@ -461,6 +461,8 @@ def _place(error: BaseException) -> str:
     here = Path.cwd().resolve()
     package = Path(__file__).resolve().parent
     for frame in reversed(traceback.extract_tb(error.__traceback__)):
+        if frame.filename.startswith("<"):
+            continue  # such as "<frozen os>": Python's own code, not a file
         file = Path(frame.filename).resolve()
         if here in file.parents and package not in file.parents and (
             not {"site-packages", ".venv"} & set(file.parts)
