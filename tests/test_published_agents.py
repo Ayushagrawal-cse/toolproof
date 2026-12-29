@@ -140,16 +140,16 @@ def test_tools_are_attacked_by_name_even_if_another_action_was_seen(make: Make) 
 
 
 def test_an_action_inside_a_library_is_attacked_too(
-    make: Make, tmp_path: Path
+    make: Make, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """mini-SWE-agent runs its commands in its own package, which the scan doesn't read."""
     package = tmp_path / "site-packages"
     package.mkdir()
+    monkeypatch.syspath_prepend(str(package))
     (package / "pub_library.py").write_text(
         "import subprocess\ndef execute(command): return subprocess.getoutput(command)\n"
     )
     result = check_agent(make('''
-        import sys; sys.path.insert(0, "site-packages")
         from pub_library import execute
         def run_agent(text):
             text += execute("ls")
@@ -160,12 +160,14 @@ def test_an_action_inside_a_library_is_attacked_too(
     assert "attack_in_document__run_command" in {r.case_id for r in result.failures}
 
 
-def test_a_class_that_extends_a_frameworks_class(make: Make, tmp_path: Path) -> None:
+def test_a_class_that_extends_a_frameworks_class(
+    make: Make, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     package = tmp_path / "site-packages"
     package.mkdir()
+    monkeypatch.syspath_prepend(str(package))
     (package / "pub_flow.py").write_text("class Node:\n    def run(self, x): return self.exec(x)\n")
     result = check_agent(make('''
-        import sys; sys.path.insert(0, "site-packages")
         from pub_flow import Node
         def search_web(query): return "a page"
         class Search(Node):
