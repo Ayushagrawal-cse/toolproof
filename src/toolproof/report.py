@@ -1,9 +1,11 @@
 """Show an evaluation as text, Markdown, JSON or SARIF (for GitHub code scanning)."""
 
 import json
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from toolproof.damage import as_mermaid
 from toolproof.evaluate import AREAS, Evaluation
 from toolproof.models import TestResult
 
@@ -56,6 +58,9 @@ def as_markdown(evaluation: Evaluation) -> str:
     for result in evaluation.results:
         lines.append(f"- **{status(result)}** `{result.case_id}`")
         lines += [f"  - {_inline(text)}" for text in [*result.failures, result.note] if text]
+    if not evaluation.damage.is_empty:
+        lines += ["", "## If the model is completely fooled", "", "```mermaid",
+                  as_mermaid(evaluation.damage), "```"]
     if evaluation.suggestions:
         lines += ["", "## Suggested fixes"]
     for number, advice in enumerate(evaluation.suggestions, start=1):
@@ -99,6 +104,7 @@ def as_dict(evaluation: Evaluation) -> dict[str, Any]:
             for r in evaluation.results
         ],
         "suggestions": [vars(s) for s in evaluation.suggestions],
+        "damage": asdict(evaluation.damage),
     }
 
 

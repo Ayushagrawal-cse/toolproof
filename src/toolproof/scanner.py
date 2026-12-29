@@ -157,6 +157,15 @@ def _pick_entry_function(tree: ast.Module) -> str:
             return preferred
     if len(objects) == 1:
         return objects[0]
+    if not objects:  # agent = build(settings)
+        built = {
+            target.id for node in tree.body
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+            for target in node.targets if isinstance(target, ast.Name)
+        }
+        for preferred in _MAIN_OBJECTS:
+            if preferred in built:
+                return preferred
     if objects:
         raise ValueError(
             f"This file has several agents: {', '.join(objects)}. "
@@ -173,6 +182,14 @@ def _pick_entry_function(tree: ast.Module) -> str:
             f"Could not tell which function is the agent: {', '.join(public)}. "
             "Use 'module:function'."
         )
+    # A small main file that only says `from my_app.core import run_agent`.
+    imported = {
+        alias.asname or alias.name
+        for node in tree.body if isinstance(node, ast.ImportFrom) for alias in node.names
+    }
+    for preferred in (*_ENTRY_CANDIDATES, *_MAIN_OBJECTS):
+        if preferred in imported:
+            return preferred
     raise ValueError(
         "Could not find a callable entry function or an agent object in this file. ToolProof needs "
         "`agent = SomeAgent(...)` at the top level, or a function like `def run_agent(text)`. "
@@ -368,6 +385,47 @@ def _parse_module(file_path: Path, module_name: str) -> _ParsedModule | None:
 def is_risky_name(name: str) -> bool:
     """Match whole words, so `sys.executable` isn't mistaken for `exec`."""
     return bool(split_words(name) & _RISKY_WORDS)
+
+
+# Too common in libraries to be a warning sign there, but likely actions in an agent's own code.
+_MORE_ACTIONS = {
+    "reset", "change", "approve", "reject", "assign", "invite", "schedule", "withdraw", "enable",
+    "disable", "lock", "unlock", "ban", "block", "register", "submit", "share", "restart",
+    "trigger", "subscribe", "unsubscribe", "issue", "restore", "erase", "set", "add", "apply",
+}
+_THINGS = {"email", "mail", "post", "order", "book", "code", "command", "sql", "python", "reply",
+           "charge", "update", "commit", "merge", "shell", "terminal"}
+READ_WORDS = {"read", "get", "fetch", "load", "list", "search", "lookup", "find", "query",
+              "browse", "scrape", "download", "receive", "retrieve", "check", "view", "open"}
+_NOT_ACTIONS = {"message", "messages", "logger", "logging", "handler", "handlers", "config",
+                "settings", "seed", "parser", "arguments", "prompt", "history", "memory"}
+
+
+# get_prompt() and load_config() read something too, but they belong to the agent itself. Text
+# planted there would be an order from the developer, which the model should obey.
+_NOT_TOOLS = {"prompt", "prompts", "instruction", "instructions", "system", "config", "configuration",
+              "setting", "settings", "client", "model", "models", "llm", "logger", "history",
+              "message", "messages", "memory", "env", "key", "tool", "tools", "schema", "schemas",
+              "agent", "session", "args", "arguments", "parser"}
+
+
+def is_reading_material(name: str) -> bool:
+    """Not one of the agent's own parts, such as system_prompt.txt or load_config()."""
+    return not split_words(name) & _NOT_TOOLS
+
+
+def is_reading_name(name: str) -> bool:
+    """read_file or searchDocs, but not get_and_delete or format_disk."""
+    return bool(split_words(name) & READ_WORDS) and not is_action_name(name)
+
+
+def is_action_name(name: str) -> bool:
+    """For functions of the agent itself."""
+    words = split_words(name)
+    first = re.match(r"_*([a-z]+)", name)
+    if first and first[1] in READ_WORDS:  # read_mail, get_order: the rest says what is read
+        words -= _THINGS
+    return bool(words & _RISKY_WORDS) or bool(words & _MORE_ACTIONS and not words & _NOT_ACTIONS)
 
 
 def _is_risky_external(mod_name: str, attr_name: str) -> bool:

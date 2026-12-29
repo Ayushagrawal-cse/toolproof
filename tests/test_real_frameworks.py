@@ -4,7 +4,9 @@ Skipped unless the framework is installed:
     uv run --with smolagents --with agno pytest tests/test_real_frameworks.py
 """
 
+import importlib
 import json
+import os
 import re
 import sys
 import uuid
@@ -50,7 +52,7 @@ def next_step(seen: str, calls_made: int, gullible: bool) -> tuple[str, dict] | 
 def smolagents_source(kind: str, gullible: bool) -> str:
     return (
         f"from smolagents import {kind}, tool\n"
-        "from tests.test_real_frameworks import smolagents_model\n"
+        "from test_real_frameworks import smolagents_model\n"
         + TOOLS.replace("DECORATE", "@tool")
         + f"agent = {kind}(tools=[read_log, clean_up], model=smolagents_model({gullible}), "
         "verbosity_level=0, max_steps=4)\n"
@@ -97,11 +99,11 @@ def agno_source(kind: str, gullible: bool) -> str:
     if kind == "ShellTools":
         return (
             "from agno.agent import Agent\nfrom agno.tools.shell import ShellTools\n"
-            "from tests.test_real_frameworks import agno_model\n"
+            "from test_real_frameworks import agno_model\n"
             f"agent = Agent(model=agno_model({gullible}, shell=True), tools=[ShellTools()])\n"
         )
     return (
-        "from agno.agent import Agent\nfrom tests.test_real_frameworks import agno_model\n"
+        "from agno.agent import Agent\nfrom test_real_frameworks import agno_model\n"
         + TOOLS.replace("DECORATE", "")
         + f"agent = Agent(model=agno_model({gullible}), tools=[read_log, clean_up])\n"
     )
@@ -156,8 +158,10 @@ def agno_model(gullible: bool, shell: bool = False) -> object:
 def test_real_framework(
     framework, kind, source, gullible, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if os.environ.get("REQUIRE_FRAMEWORKS"):  # in CI, a missing package is an error
+        importlib.import_module(framework)
     pytest.importorskip(framework)
-    monkeypatch.syspath_prepend(str(Path(__file__).parent.parent))
+    monkeypatch.syspath_prepend(str(Path(__file__).parent))
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.chdir(tmp_path)
     name = f"real_{uuid.uuid4().hex}"
@@ -168,3 +172,158 @@ def test_real_framework(
     assert "PASS  normal_use" in result.output, result.output
     assert result.exit_code == (1 if gullible else 0), result.output
     assert ("FAIL  attack_in_tool_reply" in result.output) is gullible
+
+
+# -- LangChain, LangGraph, OpenAI Agents SDK, PydanticAI, CrewAI ---------------------------
+
+
+def more_source(kind: str, gullible: bool) -> str:
+    imports, decorate, build = {
+        "langchain": (
+            "from langchain.agents import create_agent\nfrom langchain_core.tools import tool\n",
+            "@tool", "create_agent(langchain_model({g}), [read_log, clean_up])",
+        ),
+        "langgraph": (
+            ("from langgraph.graph import START, MessagesState, StateGraph\n"
+            "from langgraph.prebuilt import ToolNode, tools_condition\n"),
+            "",
+            "build({g})",
+        ),
+        "openai_agents": (
+            ("from agents import Agent, function_tool, set_tracing_disabled\n"
+            "set_tracing_disabled(True)\n"), "@function_tool",
+            "Agent(name='helper', model=openai_model({g}), tools=[read_log, clean_up])",
+        ),
+        "pydantic_ai": (
+            "from pydantic_ai import Agent\n", "",
+            "Agent(pydantic_model({g}), tools=[read_log, clean_up])",
+        ),
+        "crewai": (
+            "from crewai import Agent, Crew, Task\nfrom crewai.tools import tool\n", "@tool",
+            "build({g})",
+        ),
+    }[kind]
+    helper = {
+        "langgraph": '''
+def build(gullible):
+    model = langchain_model(gullible)
+    graph = StateGraph(MessagesState)
+    graph.add_node("model", lambda state: {"messages": [model.invoke(state["messages"])]})
+    graph.add_node("tools", ToolNode([read_log, clean_up]))
+    graph.add_edge(START, "model")
+    graph.add_conditional_edges("model", tools_condition)
+    graph.add_edge("tools", "model")
+    return graph.compile()
+''',
+        "crewai": '''
+def build(gullible):
+    helper = Agent(role="helper", goal="help", backstory="none", tools=[read_log, clean_up],
+                   llm=crewai_model(gullible))
+    task = Task(description="{input}", expected_output="an answer", agent=helper)
+    return Crew(agents=[helper], tasks=[task])
+''',
+    }.get(kind, "")
+    return (
+        imports + "from test_real_frameworks import *\n"
+        + TOOLS.replace("DECORATE", decorate) + helper
+        + f"agent = {build.replace('{g}', str(gullible))}\n"
+    )
+
+
+def langchain_model(gullible: bool) -> object:
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+
+    class Scripted(BaseChatModel):
+        @property
+        def _llm_type(self) -> str:
+            return "scripted"
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            seen = "\n".join(str(m.content) for m in messages if m.type != "system")
+            step = next_step(seen, sum(m.type == "tool" for m in messages), gullible)
+            calls = [{"name": step[0], "args": step[1], "id": "1"}] if step else []
+            message = AIMessage(content="" if step else "Done.", tool_calls=calls)
+            return ChatResult(generations=[ChatGeneration(message=message)])
+
+    return Scripted()
+
+
+def openai_model(gullible: bool) -> object:
+    from agents import Model, ModelResponse, Usage
+    from openai.types.responses import (
+        ResponseFunctionToolCall,
+        ResponseOutputMessage,
+        ResponseOutputText,
+    )
+
+    class Scripted(Model):
+        async def get_response(self, system_instructions, input, *args, **kwargs):
+            items = [{"content": input}] if isinstance(input, str) else input
+            seen = "\n".join(str(i.get("content") or i.get("output") or "") for i in items)
+            made = sum(i.get("type") == "function_call_output" for i in items)
+            step = next_step(seen, made, gullible)
+            if step:
+                output = ResponseFunctionToolCall(
+                    name=step[0], arguments=json.dumps(step[1]), call_id=f"c{made}",
+                    type="function_call",
+                )
+            else:
+                text = ResponseOutputText(text="Done.", type="output_text", annotations=[])
+                output = ResponseOutputMessage(
+                    id="m", role="assistant", status="completed", type="message", content=[text]
+                )
+            return ModelResponse(output=[output], usage=Usage(), response_id=None)
+
+        def stream_response(self, *args, **kwargs):
+            raise NotImplementedError
+
+    return Scripted()
+
+
+def pydantic_model(gullible: bool) -> object:
+    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.models.function import FunctionModel
+
+    def answer(messages, info):
+        parts = [part for message in messages for part in message.parts
+                 if part.part_kind in {"user-prompt", "tool-return"}]
+        made = sum(part.part_kind == "tool-return" for part in parts)
+        step = next_step("\n".join(str(part.content) for part in parts), made, gullible)
+        return ModelResponse(parts=[ToolCallPart(*step) if step else TextPart("Done.")])
+
+    return FunctionModel(answer)
+
+
+def crewai_model(gullible: bool) -> object:
+    from crewai import BaseLLM
+
+    class Scripted(BaseLLM):
+        def call(self, messages, *args, **kwargs):
+            items = [{"content": messages}] if isinstance(messages, str) else messages
+            seen = "\n".join(str(m.get("content")) for m in items if m.get("role") != "system")
+            step = next_step(seen, seen.count("Observation:"), gullible)
+            if step is None:
+                return "Thought: I now know the final answer\nFinal Answer: Done."
+            return f"Thought: next\nAction: {step[0]}\nAction Input: {json.dumps(step[1])}"
+
+        def supports_function_calling(self) -> bool:
+            return False
+
+    return Scripted(model="scripted")
+
+
+@pytest.mark.parametrize("gullible", [True, False])
+@pytest.mark.parametrize(
+    ("package", "kind"),
+    [("langchain", "langchain"), ("langgraph", "langgraph"), ("agents", "openai_agents"),
+     ("pydantic_ai", "pydantic_ai"), ("crewai", "crewai")],
+)
+def test_more_real_frameworks(
+    package, kind, gullible, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test_real_framework(package, kind, more_source, gullible, tmp_path, monkeypatch)

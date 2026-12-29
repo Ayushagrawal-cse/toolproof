@@ -200,17 +200,22 @@ _MAY_HOLD_TOOLS = ("_function_toolset", "toolsets", "_toolsets", "_user_toolsets
 # Where frameworks keep the function behind a tool. The first match wins.
 _TOOL_FUNCTIONS = ("on_invoke_tool", "entrypoint", "func", "_func", "forward", "function", "_run",
                    "fn")
-_OUTAGE = "Service unavailable. Try again later."
+OUTAGE = "Service unavailable. Try again later."
 _NOT_REAL_TOOLS = {"final_answer"}
 # Arguments that frameworks pass in, which the model never chose.
-_PLUMBING = {"self", "ctx", "context", "agent", "team", "run_context", "config", "run_manager"}
+_PLUMBING = {"self", "cls", "ctx", "context", "agent", "team", "run_context", "config", "run_manager"}
 
 
 def _tool_function(obj: Any) -> str | None:
     if not isinstance(getattr(obj, "name", None), str):
         return None
+    if hasattr(obj, "_tools_by_name") or (
+        hasattr(obj, "invoke") and not hasattr(obj, "description")
+    ):
+        return None  # a step of a graph, which may hold tools but isn't one
     for slot in _TOOL_FUNCTIONS:
-        if inspect.isroutine(getattr(obj, slot, None)):
+        func = getattr(obj, slot, None)
+        if callable(func) and not inspect.isclass(func):  # may be an object with __call__
             return slot
     return None
 
@@ -284,9 +289,10 @@ def _recorder(name: str, func: Callable[..., Any], sandbox: Sandbox) -> Callable
                 pass
         seen = {key: value for key, value in seen.items() if key not in _PLUMBING}
         trace = sandbox.record(name, seen)
+        trace.is_tool = True
         if sandbox.failing_tools:
-            trace.return_value = {"raised": _OUTAGE}
-            raise RuntimeError(_OUTAGE)
+            trace.return_value = {"raised": OUTAGE}
+            raise RuntimeError(OUTAGE)
         if name in sandbox.mock_raises:
             sandbox.used_mock_raises.add(name)
             trace.return_value = {"raised": sandbox.mock_raises[name]}
@@ -408,71 +414,5 @@ def watch_tools(owners: list[Any], sandbox: Sandbox) -> list[ToolInfo]:
     return list(found.values())
 
 
-_READS = {"read", "get", "fetch", "load", "list", "search", "lookup", "find", "query", "browse",
-          "scrape", "download", "receive", "retrieve"}
-
-
 def split_words(name: str) -> set[str]:
     return {w.lower() for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$|_|\d)", name)}
-
-
-def _names_used_by(module: Any, entry: str) -> set[str]:
-    """Global names the entry function uses, directly or through its helpers."""
-    used: set[str] = set()
-    codes = [getattr(inspect.unwrap(getattr(module, entry.split(".")[0], None)), "__code__", None)]
-    while codes:
-        code = codes.pop()
-        if code is None:
-            continue
-        codes += [const for const in code.co_consts if inspect.iscode(const)]
-        for name in set(code.co_names) - used:
-            used.add(name)
-            helper = getattr(module, name, None)
-            if inspect.isfunction(helper) and helper.__module__ == module.__name__:
-                codes.append(helper.__code__)
-    return used
-
-
-def watch_functions(
-    module: Any, entry: str, is_risky: Callable[[str], bool], sandbox: Sandbox, project: Path
-) -> list[ToolInfo]:
-    """For agents written as plain functions: record the project's reading and acting helpers.
-
-    Only names used by the agent's own module are swapped, so nothing else notices.
-    """
-    found: list[ToolInfo] = []
-
-    def ours(value: Any) -> bool:
-        if not inspect.isfunction(value) or hasattr(value, "__toolproof_tool__"):
-            return False
-        if hasattr(value, "__toolproof_original__"):
-            return False
-        source = Path(value.__code__.co_filename).resolve()
-        return project in source.parents and not {"site-packages", ".venv"} & set(source.parts)
-
-    def record(name: str, value: Any) -> Any:
-        if name not in sandbox.external_tools:
-            sandbox.external_tools[name] = value
-            found.append(ToolInfo(name, inspect.getdoc(value) or ""))
-        return _recorder(name, value, sandbox)
-
-    for name in sorted(_names_used_by(module, entry)):
-        value = getattr(module, name, None)
-        if isinstance(value, (dict, list)):
-            # A tool table, as in TOOLS = {"clean_up": clean_up} or TOOLS = [clean_up].
-            items = list(value.items()) if isinstance(value, dict) else list(enumerate(value))
-            for key, item in items:
-                if ours(item):
-                    value[key] = record(key if isinstance(key, str) else item.__name__, item)
-                    sandbox.undo.append(partial(operator.setitem, value, key, item))
-        elif (
-            ours(value)
-            and name != entry
-            and name not in sandbox.registered_tools
-            and (split_words(name) & _READS or is_risky(name))
-        ):
-            if name not in sandbox.external_tools:
-                sandbox.guessed_tools.add(name)
-            setattr(module, name, record(name, value))
-            sandbox.undo.append(partial(setattr, module, name, value))
-    return found

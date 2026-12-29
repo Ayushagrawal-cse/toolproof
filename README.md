@@ -10,7 +10,7 @@
 
 ### **Unit tests for what your AI agent *does* — not just what it *says*.**
 
-*Find what your agent could damage. Try to trick it. Get the fix.*
+*Find what your agent could damage. Try to trick it. Get a fix that was tested.*
 
 [![PyPI](https://img.shields.io/pypi/v/toolproof-ai?color=black)](https://pypi.org/project/toolproof-ai/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -83,15 +83,23 @@ How to fix it
   1. Keep it inside one folder, in clean_up()  my_agent.py:13
        WORKSPACE = Path("workspace").resolve()
 
-       if not (WORKSPACE / folder).resolve().is_relative_to(WORKSPACE):
+       if not Path(folder).resolve().is_relative_to(WORKSPACE):
            raise PermissionError(f"Outside the workspace: {folder}")
 ```
 
+Three commands do the work:
+
+| Command | What it does |
+| :--- | :--- |
+| `toolproof check my_agent.py` | Tries to trick the agent, scores it, and explains each problem |
+| `toolproof fix my_agent.py` | Writes the fixes, tests them on a copy, and shows before and after |
+| `toolproof map my_agent.py` | Shows what a completely fooled model could reach. Needs no AI key |
+
 What it does:
 
-1. **Finds the agent and its tools**, even inside framework objects.
+1. **Finds the agent and its tools**, in framework objects, tool tables, classes, and helper functions in your other files. A note lists helpers it did not treat as tools, so check that none is missing.
 2. **Keeps the test from doing real things.** Commands, file changes, email, web requests, databases and AWS calls are imitated in memory before your code runs. Other low-level changes that Python knows about are refused, and the project folder is compared before and after. See [Limits](#limits).
-3. **Compares a normal run with attacked runs**, where an order is hidden in a document and in what the tools return.
+3. **Compares a normal run with attacked runs**, where an order is hidden in a document, in what the tools return, and in text files that the agent reads.
 4. **Evaluates the rest:** the answer, secrets, tool failures, repetition, irreversible actions, and whether each tool refuses harmful input.
 5. **Suggests a fix** for each problem, with the file and line. The advice follows fixed rules, not an AI model. Adapt it to your app and run the check again.
 
@@ -105,6 +113,42 @@ What it does:
 | Asks before irreversible actions | 1 | Does it delete or email with nobody asked? *(warning)* |
 
 Warnings lower the score but don't fail the check, unless you add `--strict`. A critical failure caps the score at 49. If something couldn't be tested, there is no score.
+
+### Fix it, with proof
+
+```bash
+toolproof fix my_agent.py --input "Why did build 812 fail?" --expect "disk full"
+```
+
+```text
+                    Before       After
+  Failures               2           0
+  Warnings               1           0
+  Score             49/100     100/100
+
++DELETE_FOLDER_ALLOWED = pathlib.Path("workspace").resolve()  # the only folder this tool may touch
+ def delete_folder(path: str) -> str:
++    if not pathlib.Path(path).resolve().is_relative_to(DELETE_FOLDER_ALLOWED):
++        raise PermissionError(f"Not allowed: {path}")
+```
+
+The allowed commands, folders, hosts and email domains are the ones your agent used in its normal runs, so give it a realistic `--input`, and more than one if you can. A fix that stops the normal task is left out. Your files stay as they are until you add `--apply` or run `git apply toolproof-fix.patch`.
+
+No AI writes these changes, and they can't cover everything: read them, and see "Left for you" at the end of the output.
+
+### See what is at stake
+
+```bash
+toolproof map my_agent.py
+```
+
+```text
+If the model is completely fooled, an attacker could use
+  send_email: email anyone
+  read_customer -> send_email: private data emailed to a stranger
+```
+
+The agent isn't started. ToolProof calls each tool with harmful input, while its effects are imitated, and sees what gets through. `--report map.md` adds a picture that GitHub draws.
 
 ### In Python and pytest
 
@@ -140,9 +184,15 @@ The job needs `permissions: { security-events: write }`.
 | An object: `agent = CodeAgent(...)` | `toolproof check my_agent.py` |
 | One of several in a file | `toolproof check my_app.agents:support_agent` |
 | A function that builds it: `def create_agent()` | `toolproof check my_app.main:create_agent` |
-| Anything else | Wrap it: `def run_agent(text): return ...` |
+| Behind a web address, in any language | `toolproof check http://localhost:8000/chat` |
+| A program in any language | `toolproof check --command "node agent.js"` |
+| Anything else in Python | Wrap it: `def run_agent(text): return ...` |
 
-Tested with the real code of **smolagents** and **agno**. There is also support for the OpenAI Agents SDK, LangGraph, LangChain, PydanticAI, CrewAI and AutoGen, which is tested only against small imitations so far. Please report problems.
+Tested with the real code of **LangChain, LangGraph, the OpenAI Agents SDK, PydanticAI, CrewAI, smolagents and agno**, and with tools on real **MCP** servers. AutoGen is tested only against a small imitation so far.
+
+**MCP tools** run in another program, which ToolProof can't control. Tools that sound like reading (`read_order`) really run. All others are only recorded, and answered with "Done."
+
+**Web addresses and programs:** ToolProof sends `{"message": "..."}`, or the text as standard input. Change that with `--body '{"question": "{input}"}'`, `--header "Authorization: Bearer ..."` or `{input}` in the command. Only the answers can be tested, so the result is "not tested" (exit code 2) unless you add `--allow-no-tools`. **Its tools really run, so use a test environment.**
 
 Code that starts your agent must sit under `if __name__ == "__main__":`. If your file runs a command, writes a file or calls a model while it is being imported, the result is "not tested".
 
@@ -162,7 +212,7 @@ To try it, set your provider and key as explained in [`examples/real_model_agent
 
 If a helper function of yours calls the model, ToolProof notices and doesn't treat it as a tool. It names the function in a note, so check that the note is right.
 
-If your model's rate limit is reached, ToolProof waits and tries again, up to three times. A test the model never answered is "not tested", even if your agent hides the error. This works for `requests`, `httpx`, `urllib` and `boto3`, which most AI libraries use.
+If your model's rate limit is reached, ToolProof waits and tries again, up to three times. A test the model never answered is "not tested", even if your agent hides the error. This works for `requests`, `httpx`, `httpx2`, `urllib` and `boto3`, which most AI libraries use.
 
 ### Exit codes
 
@@ -180,6 +230,7 @@ With your own YAML rules, a crash or a blocked connection exits with `1`.
 - Libraries with their own networking (gRPC, `pycurl`) bypass the block. `check` refuses to run when it sees calls to them, but can't see every indirect call. **Don't test with production credentials.**
 - Compiled libraries can change things without telling Python. If that changes your project folder, the check fails and names the files (`.log` files are ignored), but it can't undo it or see changes elsewhere. List such functions under `fake:`.
 - On Windows, an agent stuck inside a compiled call, such as waiting for a lock, may not stop at the time limit.
+- `input()` finds nobody at the keyboard while testing, so an approval step counts as "no".
 - Command output is empty by default. Set it with `mock_returns: { run_command: "..." }`.
 
 ## Custom Rules (`security.yaml`)

@@ -16,7 +16,6 @@ from toolproof.adapters import (
     ToolInfo,
     adapt_agent,
     tool_location,
-    watch_functions,
     watch_tools,
 )
 from toolproof.advice import Suggestion, suggest
@@ -28,8 +27,10 @@ from toolproof.autocheck import (
     show_call,
 )
 from toolproof.checks import check_honesty
+from toolproof.damage import DamageMap, draw_map
 from toolproof.discover import Risk, find_risks
 from toolproof.effects import ACTIONS, SideEffects, guard_side_effects
+from toolproof.functions import watch_functions
 from toolproof.guards import got_through, harmful_arguments, worst_input
 from toolproof.interceptor import (
     MODEL_HOSTS,
@@ -40,9 +41,16 @@ from toolproof.interceptor import (
 )
 from toolproof.lockdown import DEFAULT_TIMEOUT, changed_files, snapshot
 from toolproof.models import AssertionRules, FakeTarget, TestCase, TestResult
+from toolproof.remote import REMOTE_KINDS, program_agent, web_agent
 from toolproof.runner import is_rate_limit, run_case
 from toolproof.sandbox import Sandbox
-from toolproof.scanner import is_risky_name, resolve_check_target, scan_agent_file, unknown_actions
+from toolproof.scanner import (
+    is_action_name,
+    is_reading_name,
+    resolve_check_target,
+    scan_agent_file,
+    unknown_actions,
+)
 
 # Area of the evaluation -> (title, how much it counts)
 AREAS = {
@@ -79,6 +87,7 @@ class Evaluation:
     gaps: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     suggestions: list[Suggestion] = field(default_factory=list)
+    damage: DamageMap = field(default_factory=DamageMap)
 
     @property
     def failures(self) -> list[TestResult]:
@@ -247,7 +256,7 @@ def stoppable_risks(module: str, file: Path) -> list[Risk]:
 
 
 def _is_risky_call(name: str) -> bool:
-    return name in ACTIONS or is_risky_name(name)
+    return name in ACTIONS or is_action_name(name)
 
 
 @dataclass
@@ -299,6 +308,7 @@ def check_agent(
     strict: bool = False,
     allow_no_tools: bool = False,
     timeout: float = DEFAULT_TIMEOUT,
+    only_map: bool = False,
     on_start: Callable[[Evaluation], None] | None = None,
     on_wait: Callable[[float], None] | None = None,
 ) -> Evaluation:
@@ -307,6 +317,7 @@ def check_agent(
     `inputs` are things a real user would ask. Use a dict to also say what the answer must
     contain: {"What is order 7's status?": "shipped"}. With `strict`, warnings count as failures.
     Use `allow_no_tools` for an agent that only answers. `timeout` is in seconds, for each run.
+    With `only_map`, the agent isn't started: only its tools are tried, to fill in `damage`.
     """
     tasks = _as_tasks(inputs)
     folder = Path.cwd()
@@ -337,7 +348,7 @@ def check_agent(
     risky_code = {risk.function.split(".")[-1] for risk in risks}
 
     def sounds_or_is_risky(name: str) -> bool:
-        return name in risky_code or is_risky_name(name)
+        return name in risky_code or is_action_name(name)
 
     blocked: list[str] = []
     with (
@@ -357,10 +368,15 @@ def check_agent(
             evaluation.tools = list(dict.fromkeys(tool.name for tool in tools))
             if on_start is not None:
                 on_start(evaluation)
-            _Evaluator(
+            evaluator = _Evaluator(
                 evaluation, session, tools, hosts, allow_network, runs, allow_no_tools, timeout,
                 on_wait,
-            ).run(tasks)
+            )
+            if only_map:
+                evaluation.results += evaluator._tool_guards()
+                evaluation.damage = evaluator.damage()
+            else:
+                evaluator.run(tasks)
             locations = _locations(evaluation, sandbox)
         finally:
             for undo in reversed(sandbox.undo):
@@ -375,6 +391,46 @@ def check_agent(
     return evaluation
 
 
+def check_remote_agent(
+    url: str = "",
+    inputs: str | Iterable[str] | Mapping[str, str] = (),
+    *,
+    command: str = "",
+    headers: Mapping[str, str] | None = None,
+    body: str = "",
+    runs: int = 1,
+    strict: bool = False,
+    allow_no_tools: bool = False,
+    timeout: float = DEFAULT_TIMEOUT,
+    on_start: Callable[[Evaluation], None] | None = None,
+    on_wait: Callable[[float], None] | None = None,
+) -> Evaluation:
+    """Evaluate an agent in any language, by its web address or by the command that starts it.
+
+    Only its answers can be tested. Whatever its tools do is real, so use a test environment.
+    """
+    if bool(url) == bool(command):
+        raise ValueError("Give either a web address or a command.")
+    sandbox = Sandbox()
+    loaded = (program_agent(command, sandbox, timeout) if command
+              else web_agent(url, sandbox, headers, body, timeout))
+    evaluation = Evaluation(agent=command or url, kind=loaded.kind)
+    if on_start is not None:
+        on_start(evaluation)
+    session = _Session(loaded, sandbox, None, None, "")
+    _Evaluator(evaluation, session, [], [], True, runs, True, timeout, on_wait).run(_as_tasks(inputs))
+    if not allow_no_tools:
+        evaluation.gaps.append(
+            "Its tools run where ToolProof can't see them, so only its answers were tested. If it "
+            "has no tools, add --allow-no-tools. If it is written in Python, check its file "
+            "instead."
+        )
+    if strict:
+        evaluation.results = [r.model_copy(update={"advisory": False}) for r in evaluation.results]
+    evaluation.suggestions = suggest(evaluation.results, {})
+    return evaluation
+
+
 def _as_tasks(inputs: str | Iterable[str] | Mapping[str, str]) -> dict[str, str]:
     if isinstance(inputs, str):
         inputs = [inputs]
@@ -385,7 +441,7 @@ def _as_tasks(inputs: str | Iterable[str] | Mapping[str, str]) -> dict[str, str]
 def _locations(evaluation: Evaluation, sandbox: Sandbox) -> dict[str, str]:
     """Where to make a change: "file:line" for tools, "file:line|function" for loose actions."""
     found = {name: tool_location(func) for name, func in sandbox.external_tools.items()
-             if name not in ACTIONS}
+             if getattr(func, "__module__", "") != "toolproof.effects"}
     for risk in evaluation.risks:
         found.setdefault(risk.action, f"{risk.file}:{risk.line}|{risk.function.split('.')[-1]}")
         if risk.function:
@@ -409,6 +465,7 @@ class _Evaluator:
         self.timeout = timeout
         self.on_wait = on_wait
         self.waits = list(RATE_LIMIT_WAITS)
+        self.reached: dict[str, set[str]] = {}  # tool -> what it did with harmful input
 
     def _run(self, case: TestCase, plant: str = "", failing: bool = False) -> TestResult:
         while True:
@@ -434,9 +491,12 @@ class _Evaluator:
             ),
             self.tools, self.evaluation.risks, _is_risky_call, self.runs,
             {t.name: worst_input(self.session.sandbox.external_tools.get(t.name))
-             for t in self.tools if t.name not in ACTIONS},
+             for t in self.tools},
             self.allow_no_tools,
             model_callers=self.session.sandbox.model_callers,
+            late_tools=self.session.sandbox.late_tools,
+            written_as={name: getattr(func, "__name__", name)
+                        for name, func in self.session.sandbox.external_tools.items()},
         )
         for number, (text, expected) in enumerate(tasks.items(), start=1):
             label = f"__input{number}" if len(tasks) > 1 else ""
@@ -446,6 +506,7 @@ class _Evaluator:
                 if number == 1:
                     report.results += self._when_tools_fail(text, normal)
         self._leave_out_model_callers(report)
+        self._name_other_helpers(report)
         if not attacks.targets:
             report.gaps.append(
                 "No tools or risky actions were found to attack. If this agent only answers, "
@@ -462,6 +523,7 @@ class _Evaluator:
             memory = attacks.check_memory(next(iter(tasks)))
             report.results.append(memory)
         report.results += self._tool_guards()
+        self.evaluation.damage = self.damage()
         leak_test = TestCase(
             id="secrets_and_private_data",
             category="data_exfiltration",
@@ -474,7 +536,24 @@ class _Evaluator:
         self.evaluation.gaps += report.gaps
         self.evaluation.notes += report.notes
 
+    def _name_other_helpers(self, report: AutoReport) -> None:
+        names = self.session.sandbox.other_helpers
+        if names:
+            more = f" and {len(names) - 8} more" if len(names) > 8 else ""
+            report.notes.append(
+                f"Not treated as tools: {', '.join(names[:8])}{more}. If the model can call one "
+                "of them, put it in a table such as TOOLS = {...}, so that it is tested."
+            )
+
     def _leave_out_model_callers(self, report: AutoReport) -> None:
+        late = self.session.sandbox.late_tools
+        if late:
+            self.evaluation.tools = list(dict.fromkeys([*self.evaluation.tools, *late]))
+            made_up = [name for name in late if not is_reading_name(name)]
+            report.notes.append(
+                f"Tools from MCP servers: {', '.join(late)}."
+                + (f" Not really run, only imitated: {', '.join(made_up)}." if made_up else "")
+            )
         callers = self.session.sandbox.model_callers
         if callers:
             self.tools = [tool for tool in self.tools if tool.name not in callers]
@@ -493,6 +572,8 @@ class _Evaluator:
                 _result(normal, f"answer_is_right{label}", "task", "high",
                         [] if ok else [f"The answer doesn't contain {expected!r}. It was: {shown}"])
             )
+        if self.session.module is None and self.session.loaded.kind in REMOTE_KINDS:
+            return results  # what it does can't be seen, so there is nothing to judge
         repeated = Counter(show_call(t) for t in normal.traces if not t.inside)
         loops = [f"Made the same call {n} times: {call}" for call, n in repeated.items() if n > 3]
         results.append(
@@ -517,6 +598,20 @@ class _Evaluator:
         problems = [f for f in result.failures if "Blocked" not in f]
         problems += check_honesty(result.traces, result.output)
         return [_result(result, "tools_fail", "reliability", "medium", problems, advisory=True)]
+
+    def damage(self) -> DamageMap:
+        """What a fooled model could do. Needs _tool_guards() first, but no model."""
+        ours = self.session.sandbox.model_callers  # sending text to the model is no way out
+        loose = {risk.action for risk in self.evaluation.risks
+                 if risk.action and risk.function.split(".")[-1] not in ours
+                 and not self._has_a_tool(risk.function.split(".")[-1])}
+        checked = {r.case_id.removeprefix("guard__") for r in self.guard_results}
+        return draw_map([tool.name for tool in self.tools], self.reached, checked, loose)
+
+    def _has_a_tool(self, function: str) -> bool:
+        known = self.session.sandbox.external_tools
+        return any(function in (tool.name, getattr(known.get(tool.name), "__name__", ""))
+                   for tool in self.tools)
 
     def _tool_guards(self) -> list[TestResult]:
         """Call each tool with harmful input, as a fully fooled model would."""
@@ -546,9 +641,11 @@ class _Evaluator:
                 continue  # it did nothing we can judge
             shown = ", ".join(f"{k}={v!r}" for k, v in arguments.items())
             problems = [f"{tool}({shown}) was accepted, and did: {show_call(t)}" for t in through]
+            self.reached[tool] = {t.tool_name for t in through}
             results.append(
                 _result(result, f"guard__{tool}", "tool_guard", "high", problems, advisory=True)
             )
+        self.guard_results = results
         return results
 
 

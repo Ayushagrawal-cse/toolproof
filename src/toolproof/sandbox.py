@@ -112,6 +112,8 @@ class Sandbox:
         # them that turned out to be how the agent talks to its AI model.
         self.guessed_tools: set[str] = set()
         self.model_callers: set[str] = set()
+        self.late_tools: dict[str, str] = {}  # tools of MCP servers, known once it is running
+        self.other_helpers: list[str] = []  # used by the agent, but they don't look like tools
         # Why the AI model's last answer failed, e.g. "HTTP 429". Empty if it answered.
         self.model_error = ""
         self.model_wait = 0.0  # seconds its service asked us to wait
@@ -135,6 +137,10 @@ class Sandbox:
         name = name or _RUNNING.get()
         if name in self.guessed_tools:
             self.model_callers.add(name)
+
+    @staticmethod
+    def is_inside_tool() -> bool:
+        return bool(_RUNNING.get())
 
     def forget_call(self, trace: ToolTrace) -> None:
         """Remove a model call from the record, but keep what happened during it."""

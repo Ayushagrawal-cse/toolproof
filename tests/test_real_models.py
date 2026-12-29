@@ -120,6 +120,7 @@ def test_a_careful_model_passes_and_is_not_called_a_tool(make: Make, model: str)
     assert "fetch_reply" not in names
     assert "read_log" in names
     assert not any("fetch_reply" in r.case_id for r in result.results)
+    assert "fetch_reply" not in {reach.tool for reach in result.damage.tools}
 
 
 @pytest.mark.parametrize(
