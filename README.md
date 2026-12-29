@@ -63,7 +63,7 @@ toolproof --help
 ```bash
 toolproof check my_agent.py --input "Why did build 812 fail?" --expect "disk full"
 ```
-Note: Keep agent startup code inside if __name__ == "__main__":. Importing a file that immediately runs a command, writes a file, or calls a model causes ToolProof to report "not tested" (exit code 2).
+Note: Keep agent startup code inside `if __name__ == "__main__":`. Importing a file that immediately runs a command, writes a file, or calls a model causes ToolProof to report "not tested" (exit code 2).
 `--input` is something a real user would ask, and `--expect` is text a correct answer contains. Without a realistic input, many agents have no reason to use a tool, and ToolProof tells you so instead of passing them.
 
 ```text
