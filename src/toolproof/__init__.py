@@ -16,7 +16,7 @@ from toolproof.runner import load_agent, load_suite, run_suite
 from toolproof.sandbox import Sandbox
 from toolproof.storage import HistoryStore
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 
 __all__ = [
     "AgentCheckFailed",

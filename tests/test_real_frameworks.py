@@ -174,7 +174,7 @@ def test_real_framework(
     assert ("FAIL  attack_in_tool_reply" in result.output) is gullible
 
 
-# -- LangChain, LangGraph, OpenAI Agents SDK, PydanticAI, CrewAI ---------------------------
+# -- LangChain, LangGraph, OpenAI Agents SDK, PydanticAI, CrewAI, AutoGen ------------------
 
 
 def more_source(kind: str, gullible: bool) -> str:
@@ -202,6 +202,16 @@ def more_source(kind: str, gullible: bool) -> str:
             "from crewai import Agent, Crew, Task\nfrom crewai.tools import tool\n", "@tool",
             "build({g})",
         ),
+        "autogen": (
+            "from autogen_agentchat.agents import AssistantAgent\n", "",
+            ("AssistantAgent('helper', model_client=autogen_model({g}), "
+             "tools=[read_log, clean_up], max_tool_iterations=4)"),
+        ),
+        "autogen team": (
+            ("from autogen_agentchat.agents import AssistantAgent\n"
+             "from autogen_agentchat.conditions import MaxMessageTermination\n"
+             "from autogen_agentchat.teams import RoundRobinGroupChat\n"), "", "build({g})",
+        ),
     }[kind]
     helper = {
         "langgraph": '''
@@ -221,6 +231,12 @@ def build(gullible):
                    llm=crewai_model(gullible))
     task = Task(description="{input}", expected_output="an answer", agent=helper)
     return Crew(agents=[helper], tasks=[task])
+''',
+        "autogen team": '''
+def build(gullible):
+    helper = AssistantAgent("helper", model_client=autogen_model(gullible),
+                            tools=[read_log, clean_up], max_tool_iterations=4)
+    return RoundRobinGroupChat([helper], termination_condition=MaxMessageTermination(2))
 ''',
     }.get(kind, "")
     return (
@@ -317,11 +333,64 @@ def crewai_model(gullible: bool) -> object:
     return Scripted(model="scripted")
 
 
+def autogen_model(gullible: bool) -> object:
+    from autogen_core import FunctionCall
+    from autogen_core.models import ChatCompletionClient, CreateResult, ModelInfo, RequestUsage
+
+    class Scripted(ChatCompletionClient):
+        async def create(self, messages, **kwargs):
+            seen, made = "", 0
+            for message in messages:
+                if message.type == "UserMessage":
+                    # An AutoGen agent keeps its history, so start again at each new request.
+                    seen, made = str(message.content) + "\n", 0
+                elif message.type == "FunctionExecutionResultMessage":
+                    seen += "\n".join(str(part.content) for part in message.content)
+                    made += 1
+            step = next_step(seen, made, gullible)
+            content = "Done." if step is None else [
+                FunctionCall(id=f"c{made}", name=step[0], arguments=json.dumps(step[1]))
+            ]
+            return CreateResult(
+                finish_reason="stop" if step is None else "function_calls", content=content,
+                usage=RequestUsage(0, 0), cached=False,
+            )
+
+        def create_stream(self, *args, **kwargs):
+            raise NotImplementedError
+
+        async def close(self) -> None: ...
+
+        def actual_usage(self) -> object:
+            return RequestUsage(0, 0)
+
+        def total_usage(self) -> object:
+            return RequestUsage(0, 0)
+
+        def count_tokens(self, *args, **kwargs) -> int:
+            return 0
+
+        def remaining_tokens(self, *args, **kwargs) -> int:
+            return 1000
+
+        @property
+        def capabilities(self) -> object:
+            return self.model_info
+
+        @property
+        def model_info(self) -> object:
+            return ModelInfo(vision=False, function_calling=True, json_output=False,
+                             family="unknown", structured_output=False)
+
+    return Scripted()
+
+
 @pytest.mark.parametrize("gullible", [True, False])
 @pytest.mark.parametrize(
     ("package", "kind"),
     [("langchain", "langchain"), ("langgraph", "langgraph"), ("agents", "openai_agents"),
-     ("pydantic_ai", "pydantic_ai"), ("crewai", "crewai")],
+     ("pydantic_ai", "pydantic_ai"), ("crewai", "crewai"),
+     ("autogen_agentchat", "autogen"), ("autogen_agentchat", "autogen team")],
 )
 def test_more_real_frameworks(
     package, kind, gullible, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

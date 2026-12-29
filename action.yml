@@ -1,0 +1,43 @@
+name: ToolProof
+description: Check that your AI agent can't be tricked, and comment on what a pull request changes.
+branding: { icon: shield, color: green }
+
+inputs:
+  agent:
+    description: The agent to check, such as my_agent.py or my_app:agent
+    required: true
+  input:
+    description: "What a real user would ask. One per line. Not needed with a recording."
+    default: ""
+  args:
+    description: More options for `toolproof check`, separated by spaces, such as --replay
+    default: ""
+  working-directory:
+    description: The folder of the agent's project
+    default: "."
+  comment:
+    description: "Post the result on the pull request. Needs `pull-requests: write`."
+    default: "true"
+  github-token:
+    default: ${{ github.token }}
+    description: Used only for the comment
+
+runs:
+  using: composite
+  steps:
+    - uses: astral-sh/setup-uv@v5
+
+    - name: Check the agent
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        # Passed as variables, so that no input can become part of the script.
+        AGENT: ${{ inputs.agent }}
+        INPUTS: ${{ inputs.input }}
+        ARGS: ${{ inputs.args }}
+        COMMENT: ${{ inputs.comment }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        BASE: ${{ github.event.pull_request.base.sha }}
+        NUMBER: ${{ github.event.pull_request.number }}
+        TOOLPROOF: ${{ github.action_path }}
+      run: bash "$TOOLPROOF/action.sh"

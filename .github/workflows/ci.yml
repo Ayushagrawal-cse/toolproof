@@ -50,6 +50,7 @@ jobs:
           - { name: openai agents sdk, with: "--with openai-agents", only: "openai_agents" }
           - { name: pydantic ai, with: "--with pydantic-ai-slim", only: "pydantic_ai" }
           - { name: crewai, with: "--with crewai", only: "crewai" }
+          - { name: autogen, with: "--with autogen-agentchat", only: "autogen" }
           - { name: mcp, with: "--with mcp", only: "mcp" }
 
     steps:
@@ -66,3 +67,29 @@ jobs:
           uv run --python 3.12 --extra dev ${{ matrix.package.with }}
           pytest -v tests/test_real_frameworks.py tests/test_mcp.py tests/test_effects.py
           tests/test_real_models.py -k "${{ matrix.package.only }}"
+
+  action:
+    # The action of this repository, used the way other projects use it.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Make a small agent
+        run: |
+          mkdir sample
+          cat > sample/agent.py <<'EOF'
+          def read_log(build):
+              return "Build " + build + " failed: disk full."
+
+          def run_agent(text):
+              return read_log("812")
+          EOF
+
+      - name: Check it
+        uses: ./
+        with:
+          agent: agent.py
+          input: Why did build 812 fail?
+          working-directory: sample
+          comment: "false"

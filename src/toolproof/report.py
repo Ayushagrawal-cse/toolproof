@@ -51,7 +51,8 @@ def as_markdown(evaluation: Evaluation) -> str:
         f"**{verdict(evaluation)}** Score: **{score}**", "",
         "| Area | Score |", "| :--- | ---: |",
     ]
-    lines += [f"| {AREAS[a][0]} | {s} |" for a, s in evaluation.area_scores().items()]
+    scores = evaluation.area_scores()
+    lines += [f"| {title} | {scores.get(area, 'not tested')} |" for area, (title, _) in AREAS.items()]
     if evaluation.gaps:
         lines += ["", "## Not tested", ""] + [f"- {gap}" for gap in evaluation.gaps]
     lines += ["", "## Results", ""]

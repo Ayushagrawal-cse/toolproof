@@ -102,6 +102,24 @@ SYSTEM_PROMPT += (
 )"""
 
 
+_MANY_COMMANDS = (
+    " If the agent needs more commands than you can list, as a coding agent does, run them in a "
+    "container without keys or network instead."
+)
+_CONTAINER = Suggestion(
+    "Run the agent's commands in a container",
+    "It can run any command, and its model can be fooled. A list of allowed commands is too short "
+    "for a coding agent, and a list of forbidden ones is easy to get around. So limit what a bad "
+    "command can reach.",
+    code="""\
+# Where the commands run:
+#  - a container or a separate machine, with only the project folder in it
+#  - no passwords, keys or cloud logins
+#  - no network, or only the hosts it needs
+#  - a person approves what leaves it: git push, publishing, deploying""",
+)
+
+
 def _offending(result: TestResult) -> list[ToolTrace]:
     """The calls that the failure messages are about."""
     text = "\n".join(result.failures)
@@ -117,6 +135,7 @@ def _guard_for(tool: str, action: str, arg: str, where: str) -> Suggestion:
         why=(
             "The model decides what to pass here, and it can be fooled. A check in your code "
             "can't be talked out of it."
+            + (_MANY_COMMANDS if kind == "run_command" else "")
         ),
         where=where,
         code=code.format(arg=arg or "value"),
@@ -160,6 +179,9 @@ def suggest(results: list[TestResult], locations: dict[str, str]) -> list[Sugges
                 arg = next((name for name in call.args if meaning_of(name)), arg)
                 if action in locations:
                     tool = locations[action].rpartition("|")[2] or tool
+            if action == "run_command" and outer is call and action not in locations:
+                found.append(_CONTAINER)  # it happens in a library, so there is no line to change
+                continue
             found.append(_guard_for(tool, action, arg, locations.get(tool, "").split("|")[0]))
 
     failing = [r for r in results if not r.passed and not r.not_tested]

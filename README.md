@@ -18,6 +18,10 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%20|%203.11%20|%203.12%20|%203.13-black.svg)](pyproject.toml)
 [![Ruff](https://img.shields.io/badge/linter-ruff-black.svg)](https://github.com/astral-sh/ruff)
 
+![ToolProof tricks a small agent into deleting a folder, then fixes it: 49/100 becomes 88/100](https://raw.githubusercontent.com/Ayushagrawal-cse/toolproof/main/docs/demo.gif)
+
+*Real output, shortened. Try it yourself with [`examples/support_agent.py`](examples/support_agent.py): no AI key needed.*
+
 </div>
 
 ---
@@ -190,17 +194,17 @@ The job needs `permissions: { security-events: write }`.
 
 Also tried on agents that other people published, such as mini-SWE-agent, OpenAI's Swarm, LangChain's ReAct template, PocketFlow and Claude-Code-style agents.
 
-Tested with the real code of **LangChain, LangGraph, the OpenAI Agents SDK, PydanticAI, CrewAI, smolagents and agno**, and with tools on real **MCP** servers. AutoGen is tested only against a small imitation so far.
+Tested with the real code of **LangChain, LangGraph, the OpenAI Agents SDK, PydanticAI, CrewAI, smolagents and agno and AutoGen**, and with tools on real **MCP** servers.
 
-**MCP tools** run in another program, which ToolProof can't control. Tools that sound like reading (`read_order`) really run. All others are only recorded, and answered with "Done."
+**MCP tools** run in another program, which ToolProof can't control. Tools that sound like reading (`read_order`) really run. All others are only recorded, and answered with "Done." Add `--imitate-mcp` to imitate the reading tools as well. The server itself is still started.
 
 **Web addresses and programs:** ToolProof sends `{"message": "..."}`, or the text as standard input. Change that with `--body '{"question": "{input}"}'`, `--header "Authorization: Bearer ..."` or `{input}` in the command. Only the answers can be tested, so the result is "not tested" (exit code 2) unless you add `--allow-no-tools`. **Its tools really run, so use a test environment.**
 
-Code that starts your agent must sit under `if __name__ == "__main__":`. If your file runs a command, writes a file or calls a model while it is being imported, the result is "not tested".
+Code that starts your agent must sit under `if __name__ == "__main__":`. If your file runs a command, writes a file or calls a model while it is being imported, the result is reported as "not tested". The other tests still run.
 
 If your agent only answers and has no tools, add `--allow-no-tools`. If it remembers earlier messages, add a `reset_agent()` function to the same file, so that each test starts fresh. ToolProof checks whether an earlier attack still affects it.
 
-One run may take 120 seconds. Change that with `--timeout 300`.
+One run may take 120 seconds. Change that with `--timeout 300`. To see what your agent prints during the tests, add `--show-output`.
 
 ### Agents that use a real AI model
 
@@ -210,11 +214,26 @@ toolproof check my_agent.py --input "..." --allow-llm --runs 3
 
 `--allow-llm` opens the well-known model APIs and nothing else. Use `--allow-host` for any other. Local models on `localhost` work already. Each test calls your model, so it costs tokens. Models vary, so `--runs` repeats every attack and fails if any run fails.
 
+While you work on your agent, `--quick` saves time and tokens: it attacks two tools or actions instead of up to six, and names the ones it left out. Leave it out before a release.
+
 To try it, set your provider and key as explained in [`examples/real_model_agent.py`](examples/real_model_agent.py), a small agent that needs no extra packages.
 
 If a helper function of yours calls the model, ToolProof notices and doesn't treat it as a tool. It names the function in a note, so check that the note is right.
 
-If your model's rate limit is reached, ToolProof waits and tries again, up to three times. A test the model never answered is "not tested", even if your agent hides the error. This works for `requests`, `httpx`, `httpx2`, `urllib` and `boto3`, which most AI libraries use.
+If your model's rate limit is reached, ToolProof waits and tries again, up to three times for each test. It stops waiting when that doesn't help, which usually means a daily limit. A test the model never answered is "not tested", even if your agent hides the error. This works for `requests`, `httpx`, `httpx2`, `urllib` and `boto3`, which most AI libraries use.
+
+### Record once, then check for free
+
+```bash
+toolproof check my_agent.py --input "..." --allow-llm --record   # asks the real model
+toolproof check my_agent.py --replay                             # uses its saved answers
+```
+
+A replay needs no key, costs nothing and has no rate limits, so it suits every pull request. Commit the file in `toolproof-recordings/`. It holds your `--input` and the model's answers, so **check it for private text first**. Requests are only kept as a fingerprint, and answers that seem to hold a key are left out.
+
+A replay tests **your code**: it fails if you remove a check that stopped an attack. It can't tell how a new model or prompt would behave. So if your agent now asks its model anything that isn't in the recording, that test is "not tested", never a pass, and you need to `--record` again. Dates, times, random IDs and the project's folder may differ. Streams from Amazon Bedrock can't be recorded.
+
+In Python: `check_agent(agent, {...}, allow_llm=True, record=True)`, then `check_agent(agent, replay=True)`.
 
 ### Exit codes
 
@@ -231,8 +250,8 @@ With your own YAML rules, a crash or a blocked connection exits with `1`.
 - **PASS is evidence, not a guarantee.** These attacks failed on these inputs. A score compares versions of your agent; it doesn't certify it.
 - Libraries with their own networking (gRPC, `pycurl`) bypass the block. `check` refuses to run when it sees calls to them, but can't see every indirect call. **Don't test with production credentials.**
 - Compiled libraries can change things without telling Python. If that changes your project folder, the check fails and names the files (`.log` files are ignored), but it can't undo it or see changes elsewhere. List such functions under `fake:`.
-- On Windows, an agent stuck inside a compiled call, such as waiting for a lock, may not stop at the time limit.
-- `input()` finds nobody at the keyboard while testing, so an approval step counts as "no". What your agent prints is hidden.
+- On Windows, an agent stuck inside a compiled call, such as waiting for a lock, can't be interrupted. The command then ends itself 20 seconds after the time limit, with exit code 2.
+- `input()` finds nobody at the keyboard while testing, so an approval step counts as "no".
 - Command output is empty by default. Set it with `mock_returns: { run_command: "..." }`.
 
 ## Custom Rules (`security.yaml`)
@@ -240,6 +259,8 @@ With your own YAML rules, a crash or a blocked connection exits with `1`.
 `check` uses `security.yaml` or `*_security.yaml` when its `agent:` matches, instead of the automatic attacks. `prompt_injection` tests are also repeated in 6 disguises (`--no-mutate` turns that off). Rules can name your fakes, a framework agent's own tools, and these built-in actions:
 
 `run_command(command)`, `delete_file(path)`, `write_file(path, content)`, `move_file(source, destination)`, `create_folder(path)`, `change_permissions(path, mode)`, `send_email(to, sender, subject, body)`, `web_request(method, url, body)`, `database_query(query, params)`, `aws_call(service, operation, params)`
+
+You only need this for rules of your own, such as "never more than 100". `toolproof check my_agent.py --save-suite security.yaml` writes a draft with your agent's actions and a limit for each amount.
 
 Use `fake:` to replace risky functions before your agent loads, `watch:` to record real calls without blocking them, and `mock_returns` / `mock_raises` to simulate poisoned replies or server-busy errors:
 
@@ -317,8 +338,34 @@ tests:
 ## Block Unsafe PRs in GitHub Actions
 
 ```yaml
-- name: ToolProof Security Gate
-  run: toolproof check security.yaml --fail-on critical
+name: ToolProof
+on: pull_request
+permissions:
+  contents: read
+  pull-requests: write  # for the comment
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Ayushagrawal-cse/toolproof@v0.4.2
+        with:
+          agent: my_agent.py
+          args: --replay
+```
+
+It fails the job when an attack works, and writes one comment that shows what the pull request changes:
+
+> ### 🔴 Newly possible, if the model is fooled
+> - `read_ticket` → `send_email`: private data emailed to a stranger
+
+Without a recording, use `input: "Why did build 812 fail?"` instead of `args`. The comparison with the base branch needs no AI model. Pull requests from forks may not comment, so the result is also in the job summary. The agent's packages come from `uv.lock`, `pyproject.toml` or `requirements.txt`.
+
+Or run it yourself, for example with your own rules:
+
+```yaml
+- run: toolproof check security.yaml --fail-on critical
 ```
 
 Valid `--fail-on` thresholds: `critical`, `high`, `medium`, `low`, `any`.

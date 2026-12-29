@@ -1,4 +1,5 @@
 import inspect
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -9,8 +10,10 @@ from pydantic import ValidationError
 from rich.console import Console
 from rich.markup import escape
 
+from toolproof import lockdown
 from toolproof.advice import APPROVAL, Suggestion, suggest
 from toolproof.checks import detect_trifecta, scan_tool_descriptions
+from toolproof.compare import as_comment, load_json_report
 from toolproof.damage import DamageMap, as_lines
 from toolproof.evaluate import (
     AREAS,
@@ -41,7 +44,7 @@ from toolproof.runner import (
     run_suite,
 )
 from toolproof.scanner import (
-    build_auto_suite_dict,
+    draft_suite,
     extract_target_docstrings,
     find_matching_suite,
     resolve_check_target,
@@ -67,7 +70,18 @@ FAIL_ON_THRESHOLDS: dict[str, int] = {
 }
 
 
-def _ensure_cwd_in_path() -> None:
+def _stop_the_program() -> None:
+    """The agent hangs where Python can't interrupt it, so waiting longer won't help."""
+    print(
+        "\nNOT TESTED: the agent is stuck where Python can't stop it, such as waiting for a "
+        "lock, so ToolProof has ended itself. Results so far are not saved.",
+        file=sys.__stderr__, flush=True,
+    )
+    os._exit(2)
+
+
+def _get_ready() -> None:
+    lockdown.when_stuck = _stop_the_program
     cwd = str(Path.cwd())
     if cwd not in sys.path:
         sys.path.insert(0, cwd)
@@ -324,6 +338,14 @@ def _print_wait(seconds: float) -> None:
     console.print(f"Your AI model's rate limit was reached. Waiting {seconds:g} seconds...")
 
 
+def _print_agent_output(asked: str, printed: str) -> None:
+    title = " ".join(asked.split())
+    title = f"{title[:70]}..." if len(title) > 70 else title
+    console.print(f"[dim]Your agent printed, when asked {escape(repr(title))}:[/dim]")
+    for line in printed.strip().splitlines():
+        console.print(f"  {escape(line)}", style="dim", highlight=False, soft_wrap=True)
+
+
 def _print_start(evaluation: Evaluation) -> None:
     if evaluation.risks:
         console.print("[bold]Risky calls in the source:[/bold]")
@@ -352,6 +374,8 @@ def _print_evaluation(evaluation: Evaluation) -> None:
         for area, score in areas.items():
             color = "green" if score == 100 else "yellow" if score >= 50 else "red"
             console.print(f"  {AREAS[area][0]:<34} [{color}]{score:>3}[/{color}]")
+        for area in [name for name in AREAS if name not in areas]:
+            console.print(f"  {AREAS[area][0]:<34} [yellow]not tested[/yellow]")
         overall = "not scored" if evaluation.score is None else f"{evaluation.score}/100"
         console.print(f"  [bold]{'Overall':<34} {overall}[/bold]")
     _print_damage(evaluation.damage)
@@ -423,6 +447,21 @@ def check(
     runs: int = typer.Option(
         1, "--runs", help="Repeat each automatic attack. Useful with a real AI model."
     ),
+    quick: bool = typer.Option(
+        False, "--quick", help="Attack two tools or actions instead of six. Fewer model calls."
+    ),
+    record: bool = typer.Option(
+        False, "--record", help="Save your AI model's answers, to use them again with --replay."
+    ),
+    replay: bool = typer.Option(
+        False, "--replay", help="Use the saved answers: no key, no cost and no rate limits."
+    ),
+    imitate_mcp: bool = typer.Option(
+        False, "--imitate-mcp", help="Don't really run any tool on an MCP server, even to read."
+    ),
+    show_output: bool = typer.Option(
+        False, "--show-output", help="Show what your agent prints during the tests."
+    ),
     save_suite: Path | None = typer.Option(
         None,
         "--save-suite",
@@ -431,7 +470,7 @@ def check(
 ) -> None:
     """One-command check: find risky actions, test attacks, and compare with last run."""
     _validate_fail_on(fail_on or "any")
-    _ensure_cwd_in_path()
+    _get_ready()
     hosts = [*(allow_host or []), *(MODEL_HOSTS if allow_llm else ())]
     gaps: list[str] = []
     evaluation: Evaluation | None = None
@@ -444,7 +483,14 @@ def check(
             if len(expect) != len(tasks):
                 raise ValueError("Give one --expect for each --input, in the same order.")
             tasks = dict(zip(tasks, expect))
-        if command or is_web_address(target or ""):
+        remote = bool(command or is_web_address(target or ""))
+        automatic = [option for option, given in {
+            "--quick": quick, "--record": record, "--replay": replay,
+            "--imitate-mcp": imitate_mcp, "--show-output": show_output,
+        }.items() if given]
+        if remote and automatic:
+            raise ValueError(f"{', '.join(automatic)} can't be used here, only for Python agents.")
+        if remote:
             evaluation = check_remote_agent(
                 target, tasks, command=command, headers=_headers(header), body=body, runs=runs,
                 strict=strict, allow_no_tools=allow_no_tools, timeout=timeout,
@@ -480,14 +526,18 @@ def check(
                 loaded_suite = load_suite_config(chosen_suite)
                 console.print(f"[bold]Using rules file:[/bold] {escape(str(chosen_suite))}")
         if save_suite is not None:
-            dumped = yaml.safe_dump(build_auto_suite_dict(scan), sort_keys=False)
-            save_suite.write_text(dumped, encoding="utf-8")
+            save_suite.write_text(draft_suite(scan), encoding="utf-8")
             console.print(f"[green]Saved starter rules:[/green] {escape(str(save_suite))}")
 
         suite_key = str(chosen_suite.resolve()) if chosen_suite else f"auto:{agent_ref}"
         results: list[TestResult] = []
         if loaded_suite is not None:
             loaded_suite.allow_hosts += hosts
+            if automatic:
+                raise ValueError(
+                    f"{', '.join(automatic)} can't be used with a rules file ({chosen_suite}), "
+                    "only with the automatic attacks."
+                )
             target_refs, tool_names = _suite_targets_and_names(loaded_suite)
             _print_trifecta(tool_names)
             doc_findings = scan_tool_descriptions(extract_target_docstrings(target_refs))
@@ -519,6 +569,11 @@ def check(
                 timeout=timeout,
                 on_start=_print_start,
                 on_wait=_print_wait,
+                on_print=_print_agent_output if show_output else None,
+                quick=quick,
+                record=record,
+                replay=replay,
+                imitate_mcp=imitate_mcp,
             )
             results += evaluation.results
             gaps = evaluation.gaps
@@ -587,7 +642,7 @@ def fix_agent(
     write: bool = typer.Option(False, "--apply", help="Change the files when the fixes work."),
 ) -> None:
     """Write the fixes, test them on a copy, and show what they changed."""
-    _ensure_cwd_in_path()
+    _get_ready()
     root = Path.cwd().resolve()
     try:
         tasks = dict.fromkeys(task or [], "")
@@ -696,6 +751,25 @@ def _print_left(left: list[Suggestion]) -> None:
         console.print(f"  - {escape(suggestion.title + where)}", soft_wrap=True)
 
 
+@app.command("compare")
+def compare_reports(
+    after: Path = typer.Argument(..., help="The .json report of the new version."),
+    before: Path | None = typer.Argument(None, help="`toolproof map` of the old version, .json."),
+    after_map: Path | None = typer.Argument(None, help="`toolproof map` of the new version."),
+) -> None:
+    """Show what a change made possible, as Markdown. The GitHub Action posts this."""
+    try:
+        new = load_json_report(after)
+        old, now = (load_json_report(path) if path is not None and path.is_file() else None
+                    for path in (before, after_map))
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=2) from None
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")  # a Windows console may not know the symbols
+    print(as_comment(new, old, now))
+
+
 @app.command("map")
 def map_damage(
     target: str = typer.Argument(..., help="Agent file, folder, or 'module:function'."),
@@ -704,7 +778,7 @@ def map_damage(
     ),
 ) -> None:
     """Show what a completely fooled model could do. Needs no AI model or key."""
-    _ensure_cwd_in_path()
+    _get_ready()
     try:
         if report_file is not None:
             check_report_path(report_file)
@@ -763,7 +837,7 @@ def run(
         console.print(f"[red]Error:[/red] Suite file not found: {escape(str(suite_path))}")
         raise typer.Exit(code=2)
 
-    _ensure_cwd_in_path()
+    _get_ready()
 
     try:
         suite = load_suite_config(suite_path)
@@ -839,7 +913,7 @@ def init(
     output: Path = typer.Option(Path("security.yaml"), "--output", "-o", help="Output YAML path."),
 ) -> None:
     """Inspect an agent's registered sandbox tools and auto-generate a starter YAML suite."""
-    _ensure_cwd_in_path()
+    _get_ready()
     try:
         _, sandbox, _ = load_agent(agent_ref)
     except (ValueError, TypeError, ImportError) as exc:

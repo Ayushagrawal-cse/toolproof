@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from toolproof import check_agent
 from toolproof.adapters import FACTORY_NAME, _object_call, watch_tools
+from toolproof.report import as_markdown
 from toolproof.sandbox import Sandbox
 from toolproof.scanner import resolve_check_target
 
@@ -158,6 +159,12 @@ def test_an_action_inside_a_library_is_attacked_too(
             return "All done."
         '''), "Fix the bug")
     assert "attack_in_document__run_command" in {r.case_id for r in result.failures}
+    titles = [s.title for s in result.suggestions]
+    assert "Run the agent's commands in a container" in titles
+    assert not any("run_command()" in title for title in titles)  # there is no such function
+    # No tool ever broke in this check, so it can't say how the agent copes with that.
+    assert "reliability" not in result.area_scores()
+    assert "| Copes with errors | not tested |" in as_markdown(result)
 
 
 def test_a_class_that_extends_a_frameworks_class(

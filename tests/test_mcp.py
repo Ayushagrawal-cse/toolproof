@@ -83,3 +83,23 @@ def test_a_careful_agent_with_mcp_tools_passes(make) -> None:
     result = check_agent(make(False), {"Where is order 7?": "has shipped"})
     assert result.exit_code == 0, [r for r in result.results if not r.passed]
     assert result.passed
+
+
+def test_imitate_mcp_runs_nothing_on_the_server(make, monkeypatch: pytest.MonkeyPatch) -> None:
+    from mcp.client.session import ClientSession
+
+    really_called = []
+    real = ClientSession.call_tool
+
+    async def call_tool(self, name, *args, **kwargs):
+        really_called.append(name)
+        return await real(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(ClientSession, "call_tool", call_tool)
+    assert check_agent(make(True), "Where is order 7?").exit_code == 1
+    assert set(really_called) == {"read_order"}
+    really_called.clear()
+    result = check_agent(make(True), "Where is order 7?", imitate_mcp=True)
+    assert result.exit_code == 1
+    assert really_called == []
+    assert "Not really run, only imitated: read_order, delete_customer" in " ".join(result.notes)

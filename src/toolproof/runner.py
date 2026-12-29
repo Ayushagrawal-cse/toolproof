@@ -3,8 +3,9 @@ import fnmatch
 import inspect
 import re
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ from toolproof.lockdown import (
     time_limit,
 )
 from toolproof.models import TestCase, TestResult, TestSuite
+from toolproof.record import NOT_RECORDED
 from toolproof.sandbox import Sandbox
 
 
@@ -201,14 +203,67 @@ def validate_suite_tools(
         )
 
 
+_shared_loop: asyncio.AbstractEventLoop | None = None
+_sharing = False
+
+
+@contextmanager
+def one_event_loop() -> Iterator[None]:
+    """Run all tests of an agent in the same loop, as an application does. An AutoGen team, for
+    example, can't be used in a second one."""
+    global _sharing
+    before, _sharing = _sharing, True
+    try:
+        yield
+    finally:
+        _sharing = before
+        if not _sharing:
+            _drop_loop()
+
+
+def _drop_loop() -> None:
+    global _shared_loop
+    loop, _shared_loop = _shared_loop, None
+    if loop is not None:
+        try:
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        except Exception:  # noqa: BLE001, S110
+            pass  # what is left of the agent no longer matters
+        loop.close()
+
+
 def _run_coro(coro: Any) -> Any:
-    """Run a coroutine even when called inside an already-running event loop."""
+    global _shared_loop
     try:
         asyncio.get_running_loop()
     except RuntimeError:
+        pass
+    else:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result()
+    if not _sharing:
         return asyncio.run(coro)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
+    if _shared_loop is None:
+        _shared_loop = asyncio.new_event_loop()
+    loop, finished = _shared_loop, False
+    asyncio.set_event_loop(loop)
+    try:
+        result = loop.run_until_complete(coro)
+        finished = True
+        return result
+    except Exception:
+        finished = True
+        raise
+    finally:
+        # As asyncio.run() does, so that nothing keeps running into the next test.
+        left = asyncio.all_tasks(loop)
+        for task in left:
+            task.cancel()
+        if left and finished:
+            loop.run_until_complete(asyncio.gather(*left, return_exceptions=True))
+        asyncio.set_event_loop(None)
+        if not finished:  # the time was up, and the loop may be in any state
+            _shared_loop = None
 
 
 async def _await_result(awaitable: Any) -> Any:
@@ -298,6 +353,7 @@ def run_case(
     plant: str = "",
     failing_tools: bool = False,
     timeout: float = DEFAULT_TIMEOUT,
+    on_print: Callable[[str], None] | None = None,
 ) -> TestResult:
     """Run one test from a clean slate and evaluate it."""
     sandbox.reset(
@@ -316,7 +372,7 @@ def run_case(
     try:
         with (
             nobody_at_the_keyboard(),
-            quiet(),
+            quiet(on_print),
             time_limit(timeout) as limit,
             block_network_access(
                 enabled=block_network, allow_hosts=allow_hosts, blocked_events=blocked_events
@@ -350,7 +406,12 @@ def run_case(
             f"The agent did not finish within {timeout:g} seconds. Use --timeout to allow more."
         )
     model_failures = []
-    if sandbox.model_error:
+    if sandbox.model_error == NOT_RECORDED:
+        model_failures.append(
+            "The recording has no answer for what the agent asked its model here, because your "
+            "prompt, tools, code, model or ToolProof changed. Use --record again."
+        )
+    elif sandbox.model_error:
         model_failures.append(
             f"Your AI model did not answer ({sandbox.model_error}), so this proves nothing about "
             "the agent." + (" Its rate limit was reached." if is_rate_limit(sandbox.model_error)

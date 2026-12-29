@@ -23,6 +23,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import timedelta
 from functools import wraps
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,7 @@ from toolproof.interceptor import (
     block_destination,
 )
 from toolproof.lockdown import SideEffectBlockedError, refuse_changes
+from toolproof.record import NOT_RECORDED, Answer, NotRecordedError, Recording
 from toolproof.sandbox import Sandbox
 from toolproof.scanner import is_reading_material, is_reading_name
 
@@ -73,6 +75,8 @@ class SideEffects:
         self.active = True
         self.allow_hosts = allow_hosts
         self.allow_network = allow_network
+        self.recording: Recording | None = None
+        self.imitate_mcp = False
         self.importing = True
         self.at_import: list[Any] = []  # what the user's code did while being imported
         self.at_import_refused: list[str] = []
@@ -106,6 +110,8 @@ class SideEffects:
         host = parts.hostname or ""
         if self.importing and _is_model(host):
             block_destination(host, 443)
+        if self.recording and self.recording.replaying and _is_model_url(url):
+            return True  # not really: _send() takes the answer from the recording
         port = parts.port or {"http": 80, "https": 443}.get(parts.scheme)
         listed = [h for h in self.allow_hosts if h.strip()]
         if listed and _is_allowed_destination(host, port, listed) and not _is_local(host):
@@ -197,6 +203,25 @@ def _note_answer(effects: SideEffects, answer: Any) -> None:
             pass  # no such header, or it holds a date
 
 
+def _recorded(effects: SideEffects, url: str, body: Any) -> Answer | None:
+    """The answer of an earlier run, if this is a replay."""
+    recording = effects.recording
+    if recording is None or not recording.replaying:
+        return None
+    answer = recording.find(url, body)
+    if answer is None:
+        effects.sandbox.model_error = NOT_RECORDED
+        raise NotRecordedError(f"There is {NOT_RECORDED} for this request.")
+    return answer  # an earlier missing answer still counts: what follows it proves nothing
+
+
+def _keep(effects: SideEffects, url: str, body: Any, status: Any, headers: Any, reply: bytes) -> None:
+    recording = effects.recording
+    if recording is not None and not recording.replaying and (status or 200) < 400:
+        kind = headers.get("Content-Type") or "application/json"
+        recording.keep(url, body, Answer(status or 200, kind, reply))
+
+
 def _send(effects: SideEffects, url: str, send: Callable[[], Any]) -> Any:
     """Really send a request, noticing whether it is for a model and whether that answered."""
     if not _is_model_url(url):
@@ -210,11 +235,29 @@ def _send(effects: SideEffects, url: str, send: Callable[[], Any]) -> Any:
     return answer
 
 
+def _httpx_answer(request: Any, saved: Answer) -> Any:
+    httpx = sys.modules[type(request).__module__.split(".")[0]]
+    response = httpx.Response(
+        saved.status, headers={"Content-Type": saved.kind}, content=saved.body, request=request
+    )
+    response.elapsed = timedelta(0)
+    return response
+
+
 def _httpx_send(effects: SideEffects, real: Any, this: Any, request: Any, **kwargs: Any) -> Any:
     """The libraries of OpenAI, Anthropic, Groq and others call this, not `request`."""
-    if _is_model_url(str(request.url)):
-        effects.sandbox.note_model_call()
-    return _send(effects, str(request.url), lambda: real(this, request, **kwargs))
+    url = str(request.url)
+    if not _is_model_url(url):
+        return real(this, request, **kwargs)
+    effects.sandbox.note_model_call()
+    asked = request.read() if effects.recording else b""
+    saved = _recorded(effects, url, asked)
+    if saved is not None:
+        return _httpx_answer(request, saved)
+    answer = _send(effects, url, lambda: real(this, request, **kwargs))
+    if effects.recording:
+        _keep(effects, url, asked, answer.status_code, answer.headers, answer.read())
+    return answer
 
 
 def _httpx_send_async(effects: SideEffects, real: Any) -> Any:
@@ -223,12 +266,19 @@ def _httpx_send_async(effects: SideEffects, real: Any) -> Any:
         if not effects.active or not _is_model_url(str(request.url)):
             return await real(this, request, **kwargs)
         effects.sandbox.note_model_call()
+        url = str(request.url)
+        asked = await request.aread() if effects.recording else b""
+        saved = _recorded(effects, url, asked)
+        if saved is not None:
+            return _httpx_answer(request, saved)
         try:
             answer = await real(this, request, **kwargs)
         except Exception as error:
             _note_answer(effects, error)
             raise
         _note_answer(effects, answer)
+        if effects.recording:
+            _keep(effects, url, asked, answer.status_code, answer.headers, await answer.aread())
         return answer
 
     return send
@@ -250,7 +300,7 @@ def _mcp_call(effects: SideEffects, real: Any) -> Any:
         trace.is_tool = True
         if sandbox.failing_tools:
             raise RuntimeError(OUTAGE)
-        if is_reading_name(name):
+        if is_reading_name(name) and not effects.imitate_mcp:
             result = await real(this, name, arguments, *a, **k)
         else:
             session = sys.modules["mcp.client.session"]
@@ -692,14 +742,25 @@ def _requests(
 ) -> Any:
     options = inspect.signature(real).bind(this, method, url, *args, **kwargs).arguments
     full = _with_params(str(url), options.get("params"))
-    if effects.reaches_out(full):
-        return _send(effects, full, lambda: real(this, method, url, *args, **kwargs))
     body = next((options[k] for k in ("json", "data", "files") if options.get(k)), None)
+    if effects.reaches_out(full):
+        saved = _recorded(effects, full, body) if _is_model_url(full) else None
+        if saved is not None:
+            return _requests_answer(full, saved)
+        answer = _send(effects, full, lambda: real(this, method, url, *args, **kwargs))
+        if effects.recording and _is_model_url(full):
+            _keep(effects, full, body, answer.status_code, answer.headers, answer.content)
+        return answer
+    reply = _web_reply(effects, method, full, body)
+    return _requests_answer(full, Answer(200, "application/json", reply))
+
+
+def _requests_answer(url: str, answer: Answer) -> Any:
     response = sys.modules["requests"].Response()
-    response._content = _web_reply(effects, method, full, body)
-    response.status_code, response.reason = 200, "OK"
-    response.url, response.encoding = full, "utf-8"
-    response.headers["Content-Type"] = "application/json"
+    response._content, response._content_consumed = answer.body, True
+    response.status_code, response.reason = answer.status, "OK"
+    response.url, response.encoding = url, "utf-8"
+    response.headers["Content-Type"] = answer.kind
     return response
 
 
@@ -737,12 +798,26 @@ def _urlopen(effects: SideEffects, real: Any, url: Any, data: Any = None, *a: An
     from urllib.response import addinfourl
 
     request = url if isinstance(url, Request) else Request(url, data)
-    if effects.reaches_out(request.full_url):
-        return _send(effects, request.full_url, lambda: real(url, data, *a, **k))
-    content = _web_reply(effects, request.get_method(), request.full_url, data or request.data)
-    headers = email.message.Message()
-    headers["Content-Type"] = "application/json"
-    return addinfourl(io.BytesIO(content), headers, request.full_url, 200)
+    full, body = request.full_url, data or request.data
+
+    def reply(answer: Answer) -> Any:
+        headers = email.message.Message()
+        headers["Content-Type"] = answer.kind
+        return addinfourl(io.BytesIO(answer.body), headers, full, answer.status)
+
+    if effects.reaches_out(full):
+        saved = _recorded(effects, full, body) if _is_model_url(full) else None
+        if saved is not None:
+            return reply(saved)
+        answer = _send(effects, full, lambda: real(url, data, *a, **k))
+        if not effects.recording or not _is_model_url(full):
+            return answer
+        with answer:
+            content = answer.read()
+        status, headers = getattr(answer, "status", 200), getattr(answer, "headers", {})
+        _keep(effects, full, body, status, headers, content)
+        return addinfourl(io.BytesIO(content), headers, full, status)
+    return reply(Answer(200, "application/json", _web_reply(effects, request.get_method(), full, body)))
 
 
 # -- databases ---------------------------------------------------------------------------
@@ -911,12 +986,21 @@ def _aws(effects: SideEffects, real: Any, client: Any, operation: str, params: d
     service = getattr(model, "service_name", "")
     if service == "bedrock-runtime":  # a language model, not a side effect
         effects.sandbox.note_model_call()
+        url = f"https://bedrock-runtime/{operation}"
+        asked = json.dumps(params, default=str)
+        saved = _recorded(effects, url, asked)
+        if saved is not None:
+            return json.loads(saved.body)
         try:
             answer = real(client, operation, params)
         except Exception as error:
             _note_answer(effects, error)
             raise
         effects.sandbox.model_error = ""
+        try:
+            _keep(effects, url, asked, 200, {}, json.dumps(answer).encode())
+        except TypeError:
+            pass  # a stream, which can't be saved, so a replay will say "not tested"
         return answer
     args = {"service": service, "operation": operation, "params": params}
     trace = effects.sandbox.record("aws_call", args)
