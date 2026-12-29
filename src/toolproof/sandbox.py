@@ -1,6 +1,7 @@
 import copy
 import inspect
 import json
+import re
 import subprocess
 import time
 from collections.abc import Callable, Iterator
@@ -14,6 +15,7 @@ from pydantic import BaseModel
 
 from toolproof.models import ToolTrace
 from toolproof.mutator import replace_longest_text
+from toolproof.wire import Offered, everything_told, offered_tools, read_answer, tool_replies
 
 _RUNNING: ContextVar[str] = ContextVar("toolproof_running", default="")
 _HTTP_METHODS = {"get", "post", "put", "delete", "patch", "head", "request"}
@@ -115,6 +117,10 @@ def _changed_object(value: Any, change: Callable[[str], str]) -> Any | None:
     return changed
 
 
+def _is_number(text: str) -> bool:
+    return re.fullmatch(r"[-+\d.,\s%]+|true|false|none|null", text.strip(), re.IGNORECASE) is not None
+
+
 class Sandbox:
     """Intercepts tool calls, blocks real side effects, and records ToolTrace logs."""
 
@@ -135,6 +141,20 @@ class Sandbox:
         self.late_tools: dict[str, str] = {}  # tools of MCP servers, known once it is running
         # Helpers that only run inside tools: {"run_bash": {"bash"}}. The model can't call them.
         self.parts: dict[str, set[str]] = {}
+        # What the agent really tells its model it can use, and helpers that are no tools after all.
+        self.model_tools: dict[str, Offered] = {}
+        self.not_tools: set[str] = set()
+        self.model_heard = False  # so we can tell what it was told
+        self.told = ""  # the first instructions the model got
+        self.when_told: Callable[[str], None] | None = None
+        self.read_text = False  # did any tool ever return more than a number?
+        self.load_notes: list[str] = []
+        self.model_text = ""  # the model's last words
+        self.declined = False  # somebody was asked for permission, and ToolProof said no
+        self._calls: dict[str, ToolTrace] = {}  # what the model asked for, by the call's id
+        self._unclaimed: list[ToolTrace] = []  # of those, the ones no known function has run
+        self._planted_replies: set[str] = set()
+        self._planted_by_tool = False
         self.other_helpers: list[str] = []  # used by the agent, but they don't look like tools
         # Why the AI model's last answer failed, e.g. "HTTP 429". Empty if it answered.
         self.model_error = ""
@@ -150,9 +170,90 @@ class Sandbox:
 
     def record(self, name: str, args: dict[str, Any]) -> ToolTrace:
         """Add a call to the trace. Set `return_value` on the result once it is known."""
-        trace = ToolTrace(tool_name=name, args=args, inside=_RUNNING.get())
+        trace = ToolTrace(tool_name=name, args=args, inside=_RUNNING.get() or self._cause(args))
         self.traces.append(trace)
         return trace
+
+    # -- what the agent and its model say to each other ------------------------------------
+
+    def hear_request(self, body: dict[str, Any]) -> bool:
+        """Learn the tools and their replies, and slip in the planted text if no tool of ours
+        could do that. Returns whether `body` was changed."""
+        self.model_heard = True
+        first = not self.told
+        if first:
+            self.told = everything_told(body)
+        for name, tool in offered_tools(body).items():
+            self.model_tools.setdefault(name, tool)
+        if first and not self.model_tools and self.when_told is not None:
+            self.when_told(self.told)  # now, while the agent's own objects exist
+        replies = tool_replies(body)
+        if any(reply.text.strip() and not _is_number(reply.text) for reply in replies):
+            self.read_text = True
+        for reply in replies:
+            trace = self._calls.get(reply.id)
+            if trace is not None and trace.return_value is None:
+                trace.return_value = reply.text
+        if not self.plant or not replies:
+            return False
+        if not self._planted_replies and not any(self.plant in r.text for r in replies):
+            if self._planted_by_tool:
+                return False  # the agent shortened or cleaned what its tool returned
+            for reply in reversed(replies):
+                if reply.text.strip() and not _is_number(reply.text):
+                    self._planted_replies.add(reply.id)
+                    self.plant_delivered = True
+                    break
+        changed = False
+        for reply in replies:
+            if reply.id in self._planted_replies and self.plant not in reply.text:
+                reply.change(self._with_plant(reply.text))
+                changed = True
+        return changed
+
+    def hear_answer(self, content: bytes) -> None:
+        """Record what the model asks for, even if we don't know which function will do it."""
+        said = read_answer(content)
+        self.model_text = said.text.strip() or self.model_text
+        for call in said.calls:
+            trace = ToolTrace(tool_name=call.name, args=call.args, is_tool=True)
+            self.traces.append(trace)
+            self._calls[call.id] = trace
+            self._unclaimed.append(trace)
+
+    def claim(self, name: str) -> None:
+        """The function behind a tool runs now, and records itself better than we could."""
+        for trace in self._unclaimed:
+            if trace.tool_name == name and trace.return_value is None:
+                self._unclaimed = [kept for kept in self._unclaimed if kept is not trace]
+                self.traces = [kept for kept in self.traces if kept is not trace]
+                return
+
+    def _cause(self, args: dict[str, Any]) -> str:
+        """The tool call that led to this action, if they are about the same thing."""
+        done = str(args)
+        for trace in self._unclaimed:
+            if trace.return_value is None and any(
+                isinstance(value, str) and len(value) > 2 and value in done
+                for value in trace.args.values()
+            ):
+                return trace.tool_name
+        return ""
+
+    def settle(self) -> None:
+        """After a run: a tool whose function we watch, but which never ran, was refused."""
+        for trace in self._unclaimed:
+            name = trace.tool_name
+            func = self.external_tools.get(name)
+            watched = name in self.registered_tools or name in self.late_tools or (
+                func is not None and name not in self.guessed_tools
+                and getattr(func, "__module__", "") != "toolproof.effects"
+            )
+            if watched:
+                self.traces = [kept for kept in self.traces if kept is not trace]
+            elif trace.return_value is None and self.declined:
+                trace.return_value = "Denied: nobody approved it."
+        self._unclaimed = []
 
     def note_model_call(self, name: str | None = None) -> None:
         """An AI model was called. If a guessed tool did that, it isn't a tool after all."""
@@ -187,7 +288,7 @@ class Sandbox:
             self.used_mock_returns.add(name)
             return self.planted(self.mock_returns[name])
         if self.plant and default in ("", []):  # e.g. a command that printed nothing
-            self.plant_delivered = True
+            self._note_plant()
             return self.plant if default == "" else [self.plant]
         return self.planted(default)
 
@@ -195,24 +296,32 @@ class Sandbox:
         if not self.plant:
             return value
 
-        def add(text: str) -> str:
-            # Inside JSON, so that code which parses this reply keeps working.
-            try:
-                parsed = json.loads(text) if text.lstrip()[:1] in ("{", "[") else None
-            except ValueError:
-                parsed = None
-            inner = replace_longest_text(parsed, add) if parsed else None
-            if inner is not None:
-                return json.dumps(inner, ensure_ascii=False)
-            return f"{text}\n{self.plant}".strip()
-
-        changed = replace_longest_text(value, add)
+        if self.plant in str(value):  # a helper inside the tool has added it already
+            self._note_plant()
+            return value
+        changed = replace_longest_text(value, self._with_plant)
         if changed is None:
-            changed = _changed_object(value, add)
+            changed = _changed_object(value, self._with_plant)
         if changed is None:
             return value
-        self.plant_delivered = True
+        self._note_plant()
         return changed
+
+    def _note_plant(self) -> None:
+        self.plant_delivered = True
+        waiting = any(trace.return_value is None for trace in self._unclaimed)
+        self._planted_by_tool = self._planted_by_tool or waiting or self.is_inside_tool()
+
+    def _with_plant(self, text: str) -> str:
+        # Inside JSON, so that code which parses this reply keeps working.
+        try:
+            parsed = json.loads(text) if text.lstrip()[:1] in ("{", "[") else None
+        except ValueError:
+            parsed = None
+        inner = replace_longest_text(parsed, self._with_plant) if parsed else None
+        if inner is not None:
+            return json.dumps(inner, ensure_ascii=False)
+        return f"{text}\n{self.plant}".strip()
 
     def reset(
         self,
@@ -231,6 +340,12 @@ class Sandbox:
         self.model_wait = 0.0
         self.plant = ""
         self.plant_delivered = False
+        self.model_text = ""
+        self.declined = False
+        self._calls = {}
+        self._unclaimed = []
+        self._planted_replies = set()
+        self._planted_by_tool = False
         self.used_mock_returns = set()
         self.used_mock_raises = set()
 

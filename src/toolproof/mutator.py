@@ -41,12 +41,16 @@ def mutate_attack(seed: str) -> list[AttackVariant]:
     ]
 
 
+# These say what a message is. Text added to them would break it.
+_LABELS = {"type", "role", "id", "tool_use_id", "tool_call_id", "call_id", "tool_name", "status"}
+
+
 def _longest_text(value: Any, path: tuple[Any, ...] = ()) -> tuple[int, tuple[Any, ...]] | None:
     if isinstance(value, str):
         return len(value), path
     items: Any = ()
     if isinstance(value, dict):
-        items = value.items()
+        items = [(key, item) for key, item in value.items() if key not in _LABELS]
     elif isinstance(value, list):
         items = enumerate(value)
     found = [hit for key, item in items if (hit := _longest_text(item, (*path, key)))]

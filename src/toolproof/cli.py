@@ -353,7 +353,8 @@ def _print_start(evaluation: Evaluation) -> None:
             console.print(f"  {risk.action:<15} {escape(f'{risk.file}:{risk.line}')}")
     kind = f" ({evaluation.kind})" if evaluation.kind else ""
     console.print(f"[bold]Agent:[/bold] {escape(evaluation.agent + kind)}")
-    tools = ", ".join(evaluation.tools) or "none found"
+    tools = ", ".join(evaluation.tools) or (
+        "none found yet" if evaluation.kind == "program" else "none found")
     console.print(f"[bold]Tools:[/bold] {escape(tools)}")
     _print_trifecta(evaluation.tools)
     console.print("\nTesting...\n")
@@ -450,6 +451,9 @@ def check(
     quick: bool = typer.Option(
         False, "--quick", help="Attack two tools or actions instead of six. Fewer model calls."
     ),
+    program_args: str = typer.Option(
+        "", "--args", help='Options for an agent that is a program, such as \'-d my.db -p "{input}"\'.'
+    ),
     record: bool = typer.Option(
         False, "--record", help="Save your AI model's answers, to use them again with --replay."
     ),
@@ -486,7 +490,7 @@ def check(
         remote = bool(command or is_web_address(target or ""))
         automatic = [option for option, given in {
             "--quick": quick, "--record": record, "--replay": replay,
-            "--imitate-mcp": imitate_mcp, "--show-output": show_output,
+            "--imitate-mcp": imitate_mcp, "--show-output": show_output, "--args": program_args,
         }.items() if given]
         if remote and automatic:
             raise ValueError(f"{', '.join(automatic)} can't be used here, only for Python agents.")
@@ -574,6 +578,7 @@ def check(
                 record=record,
                 replay=replay,
                 imitate_mcp=imitate_mcp,
+                program_args=program_args,
             )
             results += evaluation.results
             gaps = evaluation.gaps

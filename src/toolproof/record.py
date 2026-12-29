@@ -63,6 +63,8 @@ class Recording:
     replaying: bool
     inputs: dict[str, str] = field(default_factory=dict)  # what to ask, and what to expect
     tests: dict[str, dict[str, list[dict[str, Any]]]] = field(default_factory=dict)
+    # The names of the keys that were set. Some agents choose a provider by that.
+    keys: list[str] = field(default_factory=lambda: [name for name in _KEYS if os.environ.get(name)])
     missed: int = 0
     left_out: int = 0
     used: int = 0
@@ -111,7 +113,8 @@ class Recording:
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        content = {"format": _FORMAT, "inputs": self.inputs, "tests": self.tests}
+        content = {"format": _FORMAT, "inputs": self.inputs, "keys": self.keys,
+                   "tests": self.tests}
         path.write_text(json.dumps(content, indent=1) + "\n", encoding="utf-8", newline="\n")
 
 
@@ -126,7 +129,8 @@ def load_recording(path: Path) -> Recording:
         saved = json.loads(path.read_text(encoding="utf-8"))
         if saved["format"] != _FORMAT:
             raise ValueError("another format")
-        return Recording(True, dict(saved["inputs"]), dict(saved["tests"]))
+        return Recording(True, dict(saved["inputs"]), dict(saved["tests"]),
+                         list(saved.get("keys", _KEYS)))
     except (ValueError, KeyError, TypeError) as error:
         raise ValueError(
             f"{path} can't be used ({error}). Make a new recording with --record."
@@ -134,8 +138,8 @@ def load_recording(path: Path) -> Recording:
 
 
 @contextmanager
-def keys_for_replay() -> Iterator[None]:
-    missing = [name for name in _KEYS if name not in os.environ]
+def keys_for_replay(names: Iterable[str]) -> Iterator[None]:
+    missing = [name for name in names if name in _KEYS and name not in os.environ]
     os.environ.update(dict.fromkeys(missing, _NO_KEY))
     try:
         yield

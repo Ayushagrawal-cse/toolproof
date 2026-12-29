@@ -10,7 +10,7 @@ import sys
 from collections.abc import Callable, Iterator
 from functools import partial
 from pathlib import Path
-from types import CodeType, ModuleType
+from types import CodeType, FunctionType, ModuleType
 from typing import Any
 
 from toolproof.adapters import (
@@ -24,6 +24,7 @@ from toolproof.adapters import (
 )
 from toolproof.sandbox import Sandbox
 from toolproof.scanner import READ_WORDS, is_reading_material, split_words
+from toolproof.terminal import PROGRAM
 
 _BIGGEST_TABLE = 500
 
@@ -52,6 +53,12 @@ class _Finder:
         self._others: dict[str, None] = {}
 
     def start(self, module: Any, entry: str) -> None:
+        if entry == PROGRAM:
+            program = getattr(self.sandbox.agent, "program", None)
+            if program is not None and not program.fresh:
+                self._todo.append(FunctionType(program.code, vars(module)))
+            self._follow()
+            return
         target = module
         for part in entry.split("."):
             target = getattr(target, part, None)
@@ -64,6 +71,9 @@ class _Finder:
         else:
             self._value(target)
             self._steps_of_a_graph(target)
+        self._follow()
+
+    def _follow(self) -> None:
         # First everything outside the tools. What is left then belongs to a tool.
         while self._todo or self._todo_inside:
             func, self._tool = (self._todo.pop(), "") if self._todo else self._todo_inside.pop()
