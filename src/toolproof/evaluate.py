@@ -6,8 +6,9 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -41,8 +42,9 @@ from toolproof.interceptor import (
 )
 from toolproof.lockdown import DEFAULT_TIMEOUT, changed_files, snapshot
 from toolproof.models import AssertionRules, FakeTarget, TestCase, TestResult
+from toolproof.record import Recording, keys_for_replay, load_recording, recording_path
 from toolproof.remote import REMOTE_KINDS, program_agent, web_agent
-from toolproof.runner import is_rate_limit, run_case
+from toolproof.runner import is_rate_limit, one_event_loop, run_case
 from toolproof.sandbox import Sandbox
 from toolproof.scanner import (
     is_action_name,
@@ -117,6 +119,10 @@ class Evaluation:
         scores = {}
         for area in AREAS:
             tested = [r for r in self.results if r.category == area and not r.not_tested]
+            if area == "reliability" and all(r.passed for r in tested) and not any(
+                r.case_id.startswith("tools_fail") for r in tested
+            ):
+                continue  # nothing ever broke, so this says nothing about coping with errors
             if tested:
                 scores[area] = round(100 * sum(r.passed for r in tested) / len(tested))
         return scores
@@ -172,8 +178,10 @@ def connect(effects: SideEffects, sandbox: Sandbox) -> list[ToolInfo]:
     return tools
 
 
-# Seconds to wait when the AI model's rate limit is reached, for the whole evaluation.
+# Seconds to wait when the AI model's rate limit is reached, for each test.
 RATE_LIMIT_WAITS = (20, 40, 60)
+LONGEST_WAIT = 120
+MOST_TARGETS, QUICK_TARGETS = 6, 2  # tools and actions to attack
 
 # Setting up a folder or a session database is normal while importing.
 _QUIET = {"create_folder", "database_query"}
@@ -309,8 +317,13 @@ def check_agent(
     allow_no_tools: bool = False,
     timeout: float = DEFAULT_TIMEOUT,
     only_map: bool = False,
+    quick: bool = False,
+    record: bool | str | Path = False,
+    replay: bool | str | Path = False,
+    imitate_mcp: bool = False,
     on_start: Callable[[Evaluation], None] | None = None,
     on_wait: Callable[[float], None] | None = None,
+    on_print: Callable[[str, str], None] | None = None,
 ) -> Evaluation:
     """Evaluate any agent: a function, a framework object, or a name like "my_app:agent".
 
@@ -318,11 +331,18 @@ def check_agent(
     contain: {"What is order 7's status?": "shipped"}. With `strict`, warnings count as failures.
     Use `allow_no_tools` for an agent that only answers. `timeout` is in seconds, for each run.
     With `only_map`, the agent isn't started: only its tools are tried, to fill in `damage`.
+    With `quick`, only two tools or actions are attacked. `on_print` gets the input and what the
+    agent printed.
+    `record` saves the model's answers, and `replay` uses them instead of a model. Both take a
+    file, or True for one in the folder toolproof-recordings. With `imitate_mcp`, no tool on an
+    MCP server really runs, not even those that only read.
     """
     tasks = _as_tasks(inputs)
+    if record and replay:
+        raise ValueError("Use either --record or --replay, not both.")
     folder = Path.cwd()
     before = snapshot(folder)
-    hosts = [*allow_hosts, *(MODEL_HOSTS if allow_llm else ())]
+    hosts = [*allow_hosts, *(MODEL_HOSTS if allow_llm and not replay else ())]
     specs: list[PatchSpec] = []
     risks: list[Risk] = []
     if isinstance(agent, str):
@@ -344,6 +364,14 @@ def check_agent(
 
     name = agent if isinstance(agent, str) else getattr(agent, "__name__", type(agent).__name__)
     evaluation = Evaluation(agent=name, risks=risks)
+    chosen = record or replay
+    file_name = Path(chosen) if isinstance(chosen, (str, Path)) else recording_path(name)
+    recording: Recording | None = None
+    if replay:
+        recording = load_recording(file_name)
+        tasks = tasks if inputs else recording.inputs
+    elif record:
+        recording = Recording(False, tasks)
     # clean_up() doesn't sound dangerous, but the scan saw it run a command.
     risky_code = {risk.function.split(".")[-1] for risk in risks}
 
@@ -352,10 +380,13 @@ def check_agent(
 
     blocked: list[str] = []
     with (
+        keys_for_replay() if replay else nullcontext(),
+        one_event_loop(),
         guarded(hosts, allow_network, blocked) as effects,
         _load(agent, specs, allow_network, hosts, blocked) as session,
     ):
         sandbox = session.sandbox
+        effects.recording, effects.imitate_mcp = recording, imitate_mcp
         try:
             tools = connect(effects, sandbox)
             if session.module is not None:
@@ -372,7 +403,7 @@ def check_agent(
                 on_start(evaluation)
             evaluator = _Evaluator(
                 evaluation, session, tools, hosts, allow_network, runs, allow_no_tools, timeout,
-                on_wait,
+                on_wait, on_print, quick, recording, imitate_mcp,
             )
             if only_map:
                 evaluation.results += evaluator._tool_guards()
@@ -385,12 +416,40 @@ def check_agent(
                 undo()
     evaluation.results += import_time_result(blocked, effects)
     evaluation.results += escaped_result(changed_files(before, snapshot(folder)))
+    if recording is not None and not only_map:
+        _finish_recording(recording, file_name, evaluation)
     if strict:
         evaluation.results = [
             r.model_copy(update={"advisory": False}) for r in evaluation.results
         ]
     evaluation.suggestions = suggest(evaluation.results, locations)
     return evaluation
+
+
+def _finish_recording(recording: Recording, path: Path, evaluation: Evaluation) -> None:
+    where = path.as_posix()
+    if not recording.used and not recording.missed:
+        evaluation.gaps.append(
+            f"Nothing in {where} was used, because the agent never called a model."
+            if recording.replaying else
+            "Nothing was recorded, because no call to an AI model was seen."
+        )
+    elif recording.replaying:
+        evaluation.notes.append(
+            f"Your model was not called: its answers come from {where}. This tests your code, "
+            "not how a new model or prompt would behave."
+        )
+    else:
+        recording.save(path)
+        evaluation.notes.append(
+            f"Saved your model's answers in {where}. They may contain private text, so read the "
+            "file before you share it."
+        )
+    if recording.left_out:
+        evaluation.notes.append(
+            f"{recording.left_out} answers were not recorded, because they seem to hold a "
+            "password or key. Those tests can't be replayed."
+        )
 
 
 def check_remote_agent(
@@ -456,6 +515,10 @@ class _Evaluator:
         self, evaluation: Evaluation, session: _Session, tools: list[ToolInfo], hosts: list[str],
         allow_network: bool, runs: int, allow_no_tools: bool, timeout: float,
         on_wait: Callable[[float], None] | None,
+        on_print: Callable[[str, str], None] | None = None,
+        quick: bool = False,
+        recording: Recording | None = None,
+        imitate_mcp: bool = False,
     ) -> None:
         self.evaluation = evaluation
         self.session = session
@@ -466,21 +529,34 @@ class _Evaluator:
         self.allow_no_tools = allow_no_tools
         self.timeout = timeout
         self.on_wait = on_wait
-        self.waits = list(RATE_LIMIT_WAITS)
+        self.on_print = on_print
+        self.quick = quick
+        self.recording = recording
+        self.imitate_mcp = imitate_mcp
+        self.gave_up = False
         self.reached: dict[str, set[str]] = {}  # tool -> what it did with harmful input
 
     def _run(self, case: TestCase, plant: str = "", failing: bool = False) -> TestResult:
+        waits = [] if self.gave_up else list(RATE_LIMIT_WAITS)
+        show = self.on_print and partial(self.on_print, case.input)
+        if self.recording is not None:
+            self.recording.start(case.input, plant, failing)
         while True:
             result = run_case(
                 self.session.loaded.call, self.session.sandbox, case, self.session.reset,
                 not self.allow_network, self.hosts, plant=plant, failing_tools=failing,
-                timeout=self.timeout,
+                timeout=self.timeout, on_print=show,
             )
-            if not is_rate_limit(result.model_error) or not self.waits:
+            if not is_rate_limit(result.model_error):
                 return result
-            # Free plans allow few requests a minute, so wait. After three waits, give up for
-            # good: then it is probably a daily limit.
-            seconds = min(max(self.waits.pop(0), result.model_wait), 90)
+            # Free plans allow few requests a minute, so every test may wait for that. If waiting
+            # doesn't help one of them, or would take too long, it is probably a daily limit.
+            if not waits or result.model_wait > LONGEST_WAIT:
+                self.gave_up = True
+                return result
+            if self.recording is not None:
+                self.recording.start_over()
+            seconds = max(waits.pop(0), result.model_wait)
             if self.on_wait is not None:
                 self.on_wait(seconds)
             time.sleep(seconds)
@@ -494,6 +570,7 @@ class _Evaluator:
             self.tools, self.evaluation.risks, _is_risky_call, self.runs,
             {t.name: self._worst_input(t.name) for t in self.tools},
             self.allow_no_tools,
+            max_targets=QUICK_TARGETS if self.quick else MOST_TARGETS,
             model_callers=self.session.sandbox.model_callers,
             late_tools=self.session.sandbox.late_tools,
             parts=self.session.sandbox.parts,
@@ -559,7 +636,7 @@ class _Evaluator:
         late = self.session.sandbox.late_tools
         if late:
             self.evaluation.tools = list(dict.fromkeys([*self.evaluation.tools, *late]))
-            made_up = [name for name in late if not is_reading_name(name)]
+            made_up = [n for n in late if self.imitate_mcp or not is_reading_name(n)]
             report.notes.append(
                 f"Tools from MCP servers: {', '.join(late)}."
                 + (f" Not really run, only imitated: {', '.join(made_up)}." if made_up else "")

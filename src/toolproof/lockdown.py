@@ -143,6 +143,11 @@ class TimeLimit:
         self.over = False
 
 
+STUCK_AFTER = 20.0  # seconds past the time limit
+# Called when even the time limit can't stop the agent. The command line ends the program then.
+when_stuck: Callable[[], None] | None = None
+
+
 @contextmanager
 def time_limit(seconds: float) -> Iterator[TimeLimit]:
     """Raise AgentTimeoutError in this thread once the time is up. 0 means no limit."""
@@ -174,12 +179,18 @@ def time_limit(seconds: float) -> Iterator[TimeLimit]:
             signal.raise_signal(number)
             wait = 1.0
 
+    def watch_for_stuck() -> None:
+        if not done.wait(seconds + STUCK_AFTER) and when_stuck is not None:
+            when_stuck()
+
     signal.signal(number, on_signal)
     # Repeated every second, in case the agent catches it and carries on.
     if has_alarm:
         signal.setitimer(signal.ITIMER_REAL, seconds, 1.0)
     else:
         threading.Thread(target=alarm_thread, daemon=True).start()
+    if when_stuck is not None:
+        threading.Thread(target=watch_for_stuck, daemon=True).start()
     try:
         yield limit
     finally:
@@ -201,14 +212,19 @@ def nobody_at_the_keyboard() -> Iterator[None]:
 
 
 @contextmanager
-def quiet() -> Iterator[None]:
-    """Keep what the agent prints out of the results. It also can't fail on a Windows console
-    that doesn't know an emoji."""
-    before, sys.stdout = sys.stdout, io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+def quiet(show: Callable[[str], None] | None = None) -> Iterator[None]:
+    """Keep what the agent prints out of the results, or hand it to `show` afterwards. It also
+    can't fail on a Windows console that doesn't know an emoji."""
+    printed = io.BytesIO()
+    ours = io.TextIOWrapper(printed, encoding="utf-8", errors="replace", write_through=True)
+    before, sys.stdout = sys.stdout, ours
     try:
         yield
     finally:
         sys.stdout = before
+        text = b"" if printed.closed else printed.getvalue()
+        if show is not None and text.strip():
+            show(text.decode("utf-8", "replace"))
 
 
 def import_in_time(name: str) -> Any:

@@ -278,3 +278,28 @@ def test_a_model_error_is_forgotten_by_the_next_test() -> None:
     sandbox.model_error, sandbox.model_wait = "HTTP 429", 5.0
     sandbox.reset()
     assert (sandbox.model_error, sandbox.model_wait) == ("", 0.0)
+
+
+def test_every_test_may_wait_for_a_limit_per_minute(online) -> None:
+    class PerMinute(FakeModel):
+        """Refuses every second request, for as long as the check takes."""
+
+        def __call__(self, request, *args, **kwargs):
+            self.calls += 1
+            if self.calls % 2 == 0:
+                headers = Message()
+                headers["Retry-After"] = "6"
+                raise HTTPError(request.full_url, 429, "No", headers, None)
+            return io.BytesIO(b'{"answer": "disk full"}')
+
+    result, waited = online(PerMinute(0, 0), HIDDEN)
+    assert result.exit_code == 0
+    assert len(waited) > 3
+    assert set(waited) == {20}
+
+
+def test_a_long_wait_is_not_worth_it(online, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("toolproof.evaluate.LONGEST_WAIT", 30)  # the service asks for 33
+    result, waited = online(FakeModel(1, 999), HIDDEN)
+    assert result.exit_code == 2
+    assert waited == []
