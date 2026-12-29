@@ -195,6 +195,8 @@ class ToolTrace(BaseModel):
     inside: str = ""
     # A call to the agent's own tool. False for the action itself, which may have the same name.
     is_tool: bool = False
+    # Only its name suggests that this is a tool. It may be an internal helper of the agent.
+    guessed: bool = False
 
 
 class TestResult(BaseModel):

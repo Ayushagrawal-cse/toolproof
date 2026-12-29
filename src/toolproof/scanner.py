@@ -8,6 +8,7 @@ from typing import Any
 import yaml
 
 from toolproof.adapters import FACTORY_NAME, split_words
+from toolproof.terminal import PROGRAM, check_can_run, is_program, talks
 
 _ENTRY_CANDIDATES = ("run_agent", "agent", "invoke", "run", "main")
 
@@ -150,9 +151,13 @@ def _pick_entry_function(tree: ast.Module) -> str:
     }
     with_input = [name for name, node in functions.items() if node.args.posonlyargs + node.args.args]
     objects = _agent_objects(tree)
+    program = is_program(tree)
 
     for preferred in _ENTRY_CANDIDATES:
-        if preferred in with_input:
+        # `def main(args)` is started by the file itself, with whatever it needs.
+        if preferred in with_input and not (
+            program and (preferred == "main" or not _takes_a_question(functions[preferred]))
+        ):
             return preferred
     for preferred in _MAIN_OBJECTS:
         if preferred in objects:
@@ -169,6 +174,10 @@ def _pick_entry_function(tree: ast.Module) -> str:
             if preferred in built:
                 return preferred
     if objects:
+        if main := _main_agent(tree, objects):
+            return main
+        if program:
+            return PROGRAM
         raise ValueError(
             f"This file has several agents: {', '.join(objects)}. "
             f"Choose one, for example 'module:{objects[-1]}'."
@@ -177,8 +186,16 @@ def _pick_entry_function(tree: ast.Module) -> str:
     if len(factories) == 1:
         return factories[0]
     public = [name for name in with_input if not name.startswith("_")]
-    if len(public) == 1:
+    talking = _talking(functions)
+    answering = [name for name in public if name in talking and _takes_a_question(functions[name])
+                 and not is_action_name(name) and name != "main"]
+    if len(answering) == 1:
+        return answering[0]
+    if len(public) == 1 and not program:
         return public[0]
+    if program:
+        check_can_run(tree)
+        return PROGRAM
     if public:
         raise ValueError(
             f"Could not tell which function is the agent: {', '.join(public)}. "
@@ -197,6 +214,45 @@ def _pick_entry_function(tree: ast.Module) -> str:
         "`agent = SomeAgent(...)` at the top level, or a function like `def run_agent(text)`. "
         "Then use 'module:name'."
     )
+
+
+def _main_agent(tree: ast.Module, agents: list[str]) -> str:
+    """The one that the others work for: Agent(handoffs=[billing, support])."""
+    helpers: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            own = {_last_name(t) for t in (
+                node.targets if isinstance(node, ast.Assign) else [node.target])}
+            used = {n.id for n in ast.walk(node.value) if isinstance(n, ast.Name)}
+            helpers |= (used & set(agents)) - own
+    leaders = [name for name in agents if name not in helpers]
+    if len(leaders) == 1:
+        return leaders[0]
+    # Otherwise, the only one that this file starts.
+    started = {
+        n.id for node in ast.walk(tree) if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute) and node.func.attr.startswith(("run", "invoke"))
+        for part in [node.func.value, *node.args] for n in [part] if isinstance(n, ast.Name)
+    } & set(agents)
+    return started.pop() if len(started) == 1 else ""
+
+
+def _talking(functions: dict[str, Any]) -> set[str]:
+    """Functions that use an AI model or an agent, themselves or through another one."""
+    talking = {name for name, node in functions.items() if talks(node)}
+    while more := {
+        name for name, node in functions.items() if name not in talking and any(
+            isinstance(n, ast.Call) and _last_name(n.func) in talking for n in ast.walk(node))
+    }:
+        talking |= more
+    return talking
+
+
+def _takes_a_question(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    places = [*node.args.posonlyargs, *node.args.args]
+    needed = len(places) - len(node.args.defaults) + sum(d is None for d in node.args.kw_defaults)
+    first = places[0].arg
+    return needed <= 1 and not split_words(first) & {"messages", "history", "args", "argv", "client", "config", "model"}
 
 
 def _resolve_relative_module(agent_module: str, module: str | None, level: int) -> str:
@@ -242,8 +298,23 @@ def resolve_check_target(target: str) -> tuple[str | None, Path | None]:
         else:
             raise ValueError(f"Could not find agent file or module for '{target}'.")
 
+    if "." in candidate.stem:
+        raise ValueError(
+            f"Python can't load a file with a dot in its name: {candidate.name}. Rename it, for "
+            f"example to {candidate.stem.replace('.', '_')}.py."
+        )
     tree = ast.parse(candidate.read_text(encoding="utf-8-sig"), filename=str(candidate))
     module_name = _module_from_file(candidate)
+    if "." not in module_name and any(
+        isinstance(node, ast.ImportFrom) and node.level for node in ast.walk(tree)
+    ):  # `from .tools import x` needs the folder as a package, also without an __init__.py
+        home = candidate.resolve().parent
+        if str(home.parent) not in sys.path:
+            sys.path.append(str(home.parent))
+        module_name = f"{home.name}.{candidate.stem}"
+    folder = str(candidate.resolve().parent)
+    if folder not in sys.path:  # `import llm` works for a file next to it, as when it is run
+        sys.path.append(folder)
     entry_func = _pick_entry_function(tree)
     return f"{module_name}:{entry_func}", None
 
@@ -599,6 +670,12 @@ _ACTING_WORDS = {
 }
 
 
+# execute_tool() and handle_tool_call() are how an agent reaches its tools, not one of them.
+_OF_THE_AGENT = {"tool", "tools", "call", "calls", "function", "functions", "agent", "agents",
+                 "step", "steps", "turn", "loop", "prompt", "message", "messages", "client",
+                 "model", "llm", "chat", "completion", "schema", "config", "parser", "session"}
+
+
 def unknown_actions(scan: ScanResult) -> list[dict[str, str]]:
     """The project's own functions that sound risky but contain no call we recognise.
 
@@ -615,7 +692,8 @@ def unknown_actions(scan: ScanResult) -> list[dict[str, str]]:
         )
         if file is None or project not in file.resolve().parents:
             continue
-        if not split_words(attr) & _ACTING_WORDS:
+        words = split_words(attr)
+        if not words & _ACTING_WORDS or words & _OF_THE_AGENT:
             continue
         parsed = _parse_module(file, module)
         if parsed is not None and isinstance(

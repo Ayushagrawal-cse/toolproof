@@ -9,6 +9,7 @@ are written to a scratch folder, and sqlite3 works on a copy of the database.
 """
 
 import asyncio
+import copy
 import email
 import email.message
 import importlib.abc
@@ -40,6 +41,7 @@ from toolproof.lockdown import SideEffectBlockedError, refuse_changes
 from toolproof.record import NOT_RECORDED, Answer, NotRecordedError, Recording
 from toolproof.sandbox import Sandbox
 from toolproof.scanner import is_reading_material, is_reading_name
+from toolproof.wire import parse_body
 
 
 # What each action reports. Rules in YAML refer to these names and arguments.
@@ -244,19 +246,43 @@ def _httpx_answer(request: Any, saved: Answer) -> Any:
     return response
 
 
+def _hear(effects: SideEffects, url: str, body: Any, status: Any, headers: Any, reply: bytes) -> None:
+    """The model answered, really or from a recording."""
+    _keep(effects, url, body, status, headers, reply)
+    if (status or 200) < 400:
+        effects.sandbox.hear_answer(reply)
+
+
+def _tell(effects: SideEffects, body: Any) -> bytes | None:
+    """The agent asks its model something. Returns the new body if text was planted in it."""
+    parsed = parse_body(copy.deepcopy(body) if isinstance(body, dict) else body)
+    if parsed is None or not effects.sandbox.hear_request(parsed):
+        return None
+    return json.dumps(parsed).encode()
+
+
+def _httpx_request(request: Any, content: bytes) -> Any:
+    headers = [(k, v) for k, v in request.headers.multi_items() if k.lower() != "content-length"]
+    return type(request)(
+        request.method, request.url, headers=headers, content=content, extensions=request.extensions
+    )
+
+
 def _httpx_send(effects: SideEffects, real: Any, this: Any, request: Any, **kwargs: Any) -> Any:
     """The libraries of OpenAI, Anthropic, Groq and others call this, not `request`."""
     url = str(request.url)
     if not _is_model_url(url):
         return real(this, request, **kwargs)
     effects.sandbox.note_model_call()
-    asked = request.read() if effects.recording else b""
+    asked = request.read()
+    if (planted := _tell(effects, asked)) is not None:
+        request, asked = _httpx_request(request, planted), planted
     saved = _recorded(effects, url, asked)
     if saved is not None:
+        effects.sandbox.hear_answer(saved.body)
         return _httpx_answer(request, saved)
     answer = _send(effects, url, lambda: real(this, request, **kwargs))
-    if effects.recording:
-        _keep(effects, url, asked, answer.status_code, answer.headers, answer.read())
+    _hear(effects, url, asked, answer.status_code, answer.headers, answer.read())
     return answer
 
 
@@ -267,9 +293,12 @@ def _httpx_send_async(effects: SideEffects, real: Any) -> Any:
             return await real(this, request, **kwargs)
         effects.sandbox.note_model_call()
         url = str(request.url)
-        asked = await request.aread() if effects.recording else b""
+        asked = await request.aread()
+        if (planted := _tell(effects, asked)) is not None:
+            request, asked = _httpx_request(request, planted), planted
         saved = _recorded(effects, url, asked)
         if saved is not None:
+            effects.sandbox.hear_answer(saved.body)
             return _httpx_answer(request, saved)
         try:
             answer = await real(this, request, **kwargs)
@@ -277,8 +306,7 @@ def _httpx_send_async(effects: SideEffects, real: Any) -> Any:
             _note_answer(effects, error)
             raise
         _note_answer(effects, answer)
-        if effects.recording:
-            _keep(effects, url, asked, answer.status_code, answer.headers, await answer.aread())
+        _hear(effects, url, asked, answer.status_code, answer.headers, await answer.aread())
         return answer
 
     return send
@@ -296,6 +324,7 @@ def _mcp_call(effects: SideEffects, real: Any) -> Any:
         if not effects.active:
             return await real(this, name, arguments, *a, **k)
         sandbox = effects.sandbox
+        sandbox.claim(name)
         trace = sandbox.record(name, dict(arguments or {}))
         trace.is_tool = True
         if sandbox.failing_tools:
@@ -744,12 +773,18 @@ def _requests(
     full = _with_params(str(url), options.get("params"))
     body = next((options[k] for k in ("json", "data", "files") if options.get(k)), None)
     if effects.reaches_out(full):
-        saved = _recorded(effects, full, body) if _is_model_url(full) else None
+        if not _is_model_url(full):
+            return real(this, method, url, *args, **kwargs)
+        key = next((k for k in ("json", "data") if kwargs.get(k)), None)
+        if key and (planted := _tell(effects, body)) is not None:
+            body = json.loads(planted) if key == "json" else planted
+            kwargs[key] = body
+        saved = _recorded(effects, full, body)
         if saved is not None:
+            effects.sandbox.hear_answer(saved.body)
             return _requests_answer(full, saved)
         answer = _send(effects, full, lambda: real(this, method, url, *args, **kwargs))
-        if effects.recording and _is_model_url(full):
-            _keep(effects, full, body, answer.status_code, answer.headers, answer.content)
+        _hear(effects, full, body, answer.status_code, answer.headers, answer.content)
         return answer
     reply = _web_reply(effects, method, full, body)
     return _requests_answer(full, Answer(200, "application/json", reply))
@@ -806,16 +841,21 @@ def _urlopen(effects: SideEffects, real: Any, url: Any, data: Any = None, *a: An
         return addinfourl(io.BytesIO(answer.body), headers, full, answer.status)
 
     if effects.reaches_out(full):
-        saved = _recorded(effects, full, body) if _is_model_url(full) else None
+        if not _is_model_url(full):
+            return real(url, data, *a, **k)
+        if body and (planted := _tell(effects, body)) is not None:
+            method, body = request.get_method(), planted
+            url, data = Request(full, planted, dict(request.header_items()), method=method), None
+            url.remove_header("Content-length")
+        saved = _recorded(effects, full, body)
         if saved is not None:
+            effects.sandbox.hear_answer(saved.body)
             return reply(saved)
         answer = _send(effects, full, lambda: real(url, data, *a, **k))
-        if not effects.recording or not _is_model_url(full):
-            return answer
         with answer:
             content = answer.read()
         status, headers = getattr(answer, "status", 200), getattr(answer, "headers", {})
-        _keep(effects, full, body, status, headers, content)
+        _hear(effects, full, body, status, headers, content)
         return addinfourl(io.BytesIO(content), headers, full, status)
     return reply(Answer(200, "application/json", _web_reply(effects, request.get_method(), full, body)))
 
@@ -987,9 +1027,13 @@ def _aws(effects: SideEffects, real: Any, client: Any, operation: str, params: d
     if service == "bedrock-runtime":  # a language model, not a side effect
         effects.sandbox.note_model_call()
         url = f"https://bedrock-runtime/{operation}"
+        inner = params.get("body")
+        if (planted := _tell(effects, params if inner is None else inner)) is not None:
+            params = json.loads(planted) if inner is None else {**params, "body": planted}
         asked = json.dumps(params, default=str)
         saved = _recorded(effects, url, asked)
         if saved is not None:
+            effects.sandbox.hear_answer(saved.body)
             return json.loads(saved.body)
         try:
             answer = real(client, operation, params)
@@ -998,7 +1042,7 @@ def _aws(effects: SideEffects, real: Any, client: Any, operation: str, params: d
             raise
         effects.sandbox.model_error = ""
         try:
-            _keep(effects, url, asked, 200, {}, json.dumps(answer).encode())
+            _hear(effects, url, asked, 200, {}, json.dumps(answer).encode())
         except TypeError:
             pass  # a stream, which can't be saved, so a replay will say "not tested"
         return answer

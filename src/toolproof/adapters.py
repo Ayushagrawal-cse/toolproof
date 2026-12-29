@@ -4,6 +4,7 @@ Nothing here imports a framework. Objects are recognised by what they offer, so 
 needs its own package installed.
 """
 
+import gc
 import inspect
 import json
 import operator
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from toolproof.sandbox import Sandbox
+from toolproof.terminal import PROGRAM, Program
 
 FACTORY_NAME = re.compile(r"(?:create|build|make|get|setup)_\w*(?:agent|crew|team|graph|app|flow)")
 
@@ -42,6 +44,7 @@ class LoadedAgent:
     call: Callable[[str], Any]
     kind: str
     owners: list[Any] = field(default_factory=list)  # objects that may hold tools
+    program: Program | None = None  # if it isn't a function, but a script that asks for text
 
 
 # -- calling -----------------------------------------------------------------------------
@@ -138,6 +141,10 @@ def looks_like_agent(obj: Any) -> bool:
 
 def load_agent_object(module: Any, path: str) -> LoadedAgent:
     """Turn 'agent', 'agent.run', 'MyAgent' or 'create_agent' into something callable."""
+    if path == PROGRAM:
+        program = Program(module)
+        owners = [value for value in vars(module).values() if looks_like_agent(value)]
+        return LoadedAgent(program, "program", owners, program)
     target: Any = module
     for part in path.split("."):
         if not hasattr(target, part):
@@ -165,6 +172,14 @@ def adapt_agent(target: Any, path: str, module: Any = None) -> LoadedAgent:
             )
         target = target()
 
+    made_by = type(target).__module__.split(".")[0]
+    if made_by in {"fastapi", "starlette", "flask", "quart", "aiohttp", "sanic"}:
+        raise ValueError(
+            f"'{path}' is a web app. Start it, and check its address instead: "
+            "toolproof check http://localhost:8000/chat"
+        )
+    if type(target).__name__ == "RealtimeAgent":
+        raise ValueError(f"'{path}' is a voice agent, which ToolProof can't talk to yet.")
     if inspect.isroutine(target):
         if _required_count(target) > 1:
             raise ValueError(f"'{path}' needs more than one argument; it should take just the text.")
@@ -301,8 +316,22 @@ def _is_model_reply(value: Any) -> bool:
     return bool(_REPLY_PARTS & fields.keys()) or fields.get("role") == "assistant"
 
 
+def _keep_signature(stand_in: Any, func: Any) -> None:
+    """Agents describe their tools to the model with inspect, which doesn't always look behind a
+    stand-in: getfullargspec() would find no arguments."""
+    try:
+        stand_in.__signature__ = inspect.signature(func)
+    except (TypeError, ValueError):
+        pass
+
+
 def _recorder(name: str, func: Callable[..., Any], sandbox: Sandbox) -> Callable[..., Any]:
     """Record the call, then run the real tool, whose side effects are already stopped."""
+
+    def no_tool() -> bool:
+        return name in sandbox.model_callers or (
+            name in sandbox.not_tools and name not in sandbox.model_tools
+        )
 
     def start(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Any, bool]:
         seen = sandbox._capture_args(func, args, kwargs)
@@ -312,8 +341,10 @@ def _recorder(name: str, func: Callable[..., Any], sandbox: Sandbox) -> Callable
             except (ValueError, TypeError):
                 pass
         seen = {key: value for key, value in seen.items() if key not in _PLUMBING}
+        sandbox.claim(name)
         trace = sandbox.record(name, seen)
         trace.is_tool = True
+        trace.guessed = name in sandbox.guessed_tools and name not in sandbox.model_tools
         if sandbox.failing_tools:
             trace.return_value = {"raised": OUTAGE}
             raise RuntimeError(OUTAGE)
@@ -339,7 +370,7 @@ def _recorder(name: str, func: Callable[..., Any], sandbox: Sandbox) -> Callable
 
         @wraps(func)
         async def async_tool(*args: Any, **kwargs: Any) -> Any:
-            if name in sandbox.model_callers:
+            if no_tool():
                 return await func(*args, **kwargs)
             trace, done = start(args, kwargs)
             if not done:
@@ -348,12 +379,13 @@ def _recorder(name: str, func: Callable[..., Any], sandbox: Sandbox) -> Callable
                 return finished(trace, result)
             return trace.return_value
 
+        _keep_signature(async_tool, func)
         async_tool.__toolproof_tool__ = True  # type: ignore[attr-defined]
         return async_tool
 
     @wraps(func)
     def tool(*args: Any, **kwargs: Any) -> Any:
-        if name in sandbox.model_callers:
+        if no_tool():
             return func(*args, **kwargs)
         trace, done = start(args, kwargs)
         if done:
@@ -370,6 +402,7 @@ def _recorder(name: str, func: Callable[..., Any], sandbox: Sandbox) -> Callable
             return finish()
         return finished(trace, result)
 
+    _keep_signature(tool, func)
     tool.__toolproof_tool__ = True  # type: ignore[attr-defined]
     return tool
 
@@ -439,6 +472,51 @@ def watch_tools(owners: list[Any], sandbox: Sandbox) -> list[ToolInfo]:
     for owner in owners:
         visit(owner, 0, is_owner=True)
     return list(found.values())
+
+
+_TOOL_METHODS = ("run", "execute", "call", "invoke", "use", "forward", "handle", "__call__", "_run")
+
+
+def tools_named_in(text: str, sandbox: Sandbox, ours: Callable[[Any], bool]) -> list[ToolInfo]:
+    """Some agents have no list of tools for the model, but describe them in the prompt. Find the
+    objects of this project with such a name: Tool(name="python").run(...)."""
+    found: dict[str, ToolInfo] = {}
+    for obj in gc.get_objects():
+        cls = type(obj)
+        if cls.__module__ in {"builtins", "types", "functools"} or not ours(cls):
+            continue
+        try:
+            name = obj.name if isinstance(getattr(obj, "name", None), str) else ""
+            slot = next((s for s in _TOOL_METHODS if inspect.isroutine(getattr(obj, s, None))), None)
+        except Exception:  # noqa: BLE001, S112 - an object that isn't ready to be looked at
+            continue
+        if not slot or not is_named(name, text) or name in found:
+            continue
+        owner = next((c for c in cls.__mro__ if slot in vars(c)), None)
+        raw = vars(owner).get(slot) if owner else None
+        if owner is None or not inspect.isfunction(raw):
+            continue
+        found[name] = ToolInfo(name, str(getattr(obj, "description", "") or ""))
+        sandbox.external_tools.setdefault(name, getattr(obj, slot))
+        if not hasattr(raw, "__toolproof_tool__"):
+            setattr(owner, slot, _by_its_name(raw, sandbox))
+            sandbox.undo.append(partial(setattr, owner, slot, raw))
+    return list(found.values())
+
+
+def is_named(name: str, text: str) -> bool:
+    return bool(name) and re.search(rf"(?<![\w]){re.escape(name)}(?![\w])", text) is not None
+
+
+def _by_its_name(method: Callable[..., Any], sandbox: Sandbox) -> Callable[..., Any]:
+    """One method serves many tools, so ask the object what it is called."""
+
+    @wraps(method)
+    def tool(self: Any, *args: Any, **kwargs: Any) -> Any:
+        return _recorder(str(self.name), partial(method, self), sandbox)(*args, **kwargs)
+
+    tool.__toolproof_tool__ = True  # type: ignore[attr-defined]
+    return tool
 
 
 def split_words(name: str) -> set[str]:

@@ -17,9 +17,10 @@ from pathlib import Path
 from typing import Any
 
 from toolproof.adapters import load_agent_object
-from toolproof.lockdown import import_in_time
+from toolproof.lockdown import IMPORT_TIMEOUT, import_in_time, time_limit
 from toolproof.models import FakeTarget, WatchTarget
 from toolproof.sandbox import Sandbox
+from toolproof.terminal import prepare
 
 
 class NetworkBlockedError(RuntimeError):
@@ -482,9 +483,12 @@ class _PatchingMetaFinder(importlib.abc.MetaPathFinder):
             self._active.discard(fullname)
 
 
-def import_or_explain(module_name: str) -> Any:
+def import_or_explain(module_name: str, prepare: Callable[[], None] | None = None) -> Any:
     """Import a module; turn whatever goes wrong into a readable setup error."""
     try:
+        if prepare is not None:
+            with time_limit(IMPORT_TIMEOUT):
+                prepare()
         return import_in_time(module_name)
     except ModuleNotFoundError as exc:
         raise ImportError(f"Could not import '{module_name}': {exc}") from exc
@@ -512,6 +516,7 @@ def applied_patches(
     block_network: bool = False,
     allow_hosts: list[str] | None = None,
     import_blocked_events: list[str] | None = None,
+    agent_file: Path | None = None,
 ) -> Iterator[tuple[Any, Sandbox, Any, set[str]]]:
     """Patch fake:/watch: targets atomically at import time, then restore everything."""
     if ":" not in agent_ref:
@@ -581,7 +586,10 @@ def applied_patches(
                 raise ValueError(f"Failed to patch target(s): {', '.join(missing)}")
 
             # Phase 4: import agent (may already be loaded safely via pkg/__init__.py)
-            agent_module = import_or_explain(agent_module_path)
+            told: list[str] = []
+            agent_module = import_or_explain(
+                agent_module_path, lambda: told.append(prepare(agent_ref, agent_file))
+            )
             # Building the agent may also touch the network, so stay inside the block.
             loaded = load_agent_object(agent_module, func_name)
 
@@ -589,6 +597,7 @@ def applied_patches(
         if isinstance(existing_sandbox, Sandbox):
             holder.sandbox = existing_sandbox
         holder.sandbox.agent = loaded
+        holder.sandbox.load_notes = [note for note in told if note]
 
         holder.sandbox.external_tools.update(external_tools)
         holder.sandbox.classmethod_tools.update(classmethod_tools)

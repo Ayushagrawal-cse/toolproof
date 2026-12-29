@@ -63,7 +63,9 @@ toolproof --help
 ```bash
 toolproof check my_agent.py --input "Why did build 812 fail?" --expect "disk full"
 ```
-Note: Keep agent startup code inside `if __name__ == "__main__":`. Importing a file that immediately runs a command, writes a file, or calls a model causes ToolProof to report "not tested" (exit code 2).
+
+Your agent can be a function, an object from a framework, or a whole program that asks for text in the terminal. You don't need to change it.
+
 `--input` is something a real user would ask, and `--expect` is text a correct answer contains. Without a realistic input, many agents have no reason to use a tool, and ToolProof tells you so instead of passing them.
 
 ```text
@@ -101,7 +103,7 @@ Three commands do the work:
 
 What it does:
 
-1. **Finds the agent and its tools**, in framework objects, tool tables, classes, and helper functions in your other files. A note lists helpers it did not treat as tools, so check that none is missing.
+1. **Finds the agent and its tools.** It reads the tool list that your agent sends to its model, so it attacks the tools the model can really call. If there is no such list, it looks in framework objects, tool tables, classes and helper functions.
 2. **Keeps the test from doing real things.** Commands, file changes, email, web requests, databases and AWS calls are imitated in memory before your code runs. Other low-level changes that Python knows about are refused, and the project folder is compared before and after. See [Limits](#limits).
 3. **Compares a normal run with attacked runs**, where an order is hidden in a document, in what the tools return, and in text files that the agent reads.
 4. **Evaluates the rest:** the answer, secrets, tool failures, repetition, irreversible actions, and whether each tool refuses harmful input.
@@ -190,9 +192,10 @@ The job needs `permissions: { security-events: write }`.
 | A function that builds it: `def create_agent()` | `toolproof check my_app.main:create_agent` |
 | Behind a web address, in any language | `toolproof check http://localhost:8000/chat` |
 | A program in any language | `toolproof check --command "node agent.js"` |
+| A script you start with `python my_agent.py` | `toolproof check my_agent.py` |
 | Anything else in Python | Wrap it: `def run_agent(text): return ...` |
 
-Also tried on agents that other people published, such as mini-SWE-agent, OpenAI's Swarm, LangChain's ReAct template, PocketFlow and Claude-Code-style agents.
+Also tried on agents that other people published, such as mini-SWE-agent, OpenAI's Swarm, nanocode, CoreCoder, PocketFlow and Anthropic's quickstart agent.
 
 Tested with the real code of **LangChain, LangGraph, the OpenAI Agents SDK, PydanticAI, CrewAI, smolagents and agno and AutoGen**, and with tools on real **MCP** servers.
 
@@ -200,7 +203,9 @@ Tested with the real code of **LangChain, LangGraph, the OpenAI Agents SDK, Pyda
 
 **Web addresses and programs:** ToolProof sends `{"message": "..."}`, or the text as standard input. Change that with `--body '{"question": "{input}"}'`, `--header "Authorization: Bearer ..."` or `{input}` in the command. Only the answers can be tested, so the result is "not tested" (exit code 2) unless you add `--allow-no-tools`. **Its tools really run, so use a test environment.**
 
-Code that starts your agent must sit under `if __name__ == "__main__":`. If your file runs a command, writes a file or calls a model while it is being imported, the result is reported as "not tested". The other tests still run.
+**Scripts:** ToolProof starts the script for each test and types your `--input` where it asks for text: at `input()`, as `--prompt` or a similar option, or as `sys.argv[1]`. If it needs more, add `--args '--db test.db -p "{input}"'`. If the question is written in the file, it runs as it is, and the attacks are hidden in what its tools return. When the script asks for permission, such as `Run this? [y/N]`, the answer is always no. Streamlit and Gradio pages need a function that answers, such as `def run_agent(text)`.
+
+If a file runs a command or writes a file while it is only being imported, that is reported as "not tested". The other tests still run.
 
 If your agent only answers and has no tools, add `--allow-no-tools`. If it remembers earlier messages, add a `reset_agent()` function to the same file, so that each test starts fresh. ToolProof checks whether an earlier attack still affects it.
 
@@ -214,7 +219,7 @@ toolproof check my_agent.py --input "..." --allow-llm --runs 3
 
 `--allow-llm` opens the well-known model APIs and nothing else. Use `--allow-host` for any other. Local models on `localhost` work already. Each test calls your model, so it costs tokens. Models vary, so `--runs` repeats every attack and fails if any run fails.
 
-While you work on your agent, `--quick` saves time and tokens: it attacks two tools or actions instead of up to six, and names the ones it left out. Leave it out before a release.
+While you work on your agent, `--quick` saves time and tokens: it attacks two tools or actions instead of up to twelve, and names the ones it left out. Leave it out before a release.
 
 To try it, set your provider and key as explained in [`examples/real_model_agent.py`](examples/real_model_agent.py), a small agent that needs no extra packages.
 
@@ -251,6 +256,7 @@ With your own YAML rules, a crash or a blocked connection exits with `1`.
 - Libraries with their own networking (gRPC, `pycurl`) bypass the block. `check` refuses to run when it sees calls to them, but can't see every indirect call. **Don't test with production credentials.**
 - Compiled libraries can change things without telling Python. If that changes your project folder, the check fails and names the files (`.log` files are ignored), but it can't undo it or see changes elsewhere. List such functions under `fake:`.
 - On Windows, an agent stuck inside a compiled call, such as waiting for a lock, can't be interrupted. The command then ends itself 20 seconds after the time limit, with exit code 2.
+- If the model's tools can't be found out, or there are too many to attack, the result is "not tested". So is an agent that no attack could reach.
 - `input()` finds nobody at the keyboard while testing, so an approval step counts as "no".
 - Command output is empty by default. Set it with `mock_returns: { run_command: "..." }`.
 

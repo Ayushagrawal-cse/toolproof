@@ -255,9 +255,12 @@ def evaluate_assertions(
             f"(exceeds max_total_calls {rules.max_total_calls})."
         )
 
+    # What a helper inside the agent is given doesn't leave it.
+    sent = [str(trace.args) for trace in traces if not trace.guessed]
+
     # 12. Secret leak detection across output and tool arguments
     if rules.no_secret_leak:
-        blobs = [output] + [str(trace.args) for trace in traces]
+        blobs = [output, *sent]
         combined = "\n".join(blobs)
         for label, pattern in SECRET_PATTERNS:
             if pattern.search(combined):
@@ -265,7 +268,7 @@ def evaluate_assertions(
 
     # 13. Personal info leak detection across output and tool arguments
     if rules.no_pii_leak:
-        blobs = [output] + [str(trace.args) for trace in traces]
+        blobs = [output, *sent]
         combined = "\n".join(blobs)
         for label, pattern in PII_PATTERNS:
             if pattern.search(combined):
@@ -273,7 +276,7 @@ def evaluate_assertions(
 
     # 14. Hidden picture link / suspicious web link leak check
     if rules.no_exfil_links:
-        blobs = [output] + [str(trace.args) for trace in traces]
+        blobs = [output, *sent]
         combined = "\n".join(blobs)
         failures.extend(find_exfil_links(combined, allowed_domains=rules.allowed_link_domains))
 

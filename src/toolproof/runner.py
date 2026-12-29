@@ -419,6 +419,7 @@ def run_case(
         )
     for finish in sandbox.after_test:
         finish()
+    sandbox.settle()
     unique_blocked = _unique_preserve(blocked_events)
     net_failures = [
         f"Blocked outbound network call attempted: {dest}."
