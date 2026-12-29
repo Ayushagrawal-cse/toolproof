@@ -18,7 +18,7 @@ from typing import Any
 
 from toolproof.sandbox import Sandbox
 
-FACTORY_NAME = re.compile(r"(?:create|build|make|get|setup)_\w*(?:agent|crew|team|graph|app|workflow)")
+FACTORY_NAME = re.compile(r"(?:create|build|make|get|setup)_\w*(?:agent|crew|team|graph|app|flow)")
 
 # Tried in this order on agents that aren't recognised by name.
 _RUN_METHODS = ("run_sync", "run", "invoke", "kickoff", "chat", "query", "ask", "generate")
@@ -68,7 +68,18 @@ def _object_call(agent: Any) -> tuple[Callable[[str], Any], str] | None:
         keys = ("input", "topic", "query", "question")
         return (lambda text: agent.kickoff(inputs=dict.fromkeys(keys, text))), "CrewAI crew"
     if {"langgraph"} & packages and hasattr(agent, "invoke"):
-        return (lambda text: agent.invoke({"messages": [("user", text)]})), "LangGraph"
+        def ask_graph(text: str) -> Any:
+            start = {"messages": [("user", text)]}
+            ask = agent.ainvoke if _only_async(agent) else agent.invoke
+            schema = getattr(agent, "context_schema", None)
+            if inspect.isclass(schema) and _accepts(ask, "context"):
+                try:  # LangGraph's own server also starts with the defaults
+                    return ask(start, context=schema())
+                except TypeError:
+                    pass  # it has required fields
+            return ask(start)
+
+        return ask_graph, "LangGraph"
     if type(agent).__name__ == "AgentExecutor":
         return (lambda text: agent.invoke({"input": text})), "LangChain agent"
 
@@ -81,6 +92,19 @@ def _object_call(agent: Any) -> tuple[Callable[[str], Any], str] | None:
                     return partial(_call_with, method, keyword), kind
             return method, kind
     return None
+
+
+def _only_async(graph: Any) -> bool:
+    """LangGraph refuses invoke() when a step or a tool was written with `async def`."""
+    nodes = getattr(graph, "nodes", None)
+    for node in nodes.values() if isinstance(nodes, dict) else ():
+        step = getattr(node, "bound", node)
+        tools = getattr(step, "_tools_by_name", None)
+        for part in [step, *(tools.values() if isinstance(tools, dict) else ())]:
+            written = getattr(part, "afunc", None) or getattr(part, "coroutine", None)
+            if written is not None and getattr(part, "func", written) is None:
+                return True
+    return False
 
 
 def _call_with(method: Callable[..., Any], keyword: str, text: str) -> Any:
@@ -386,6 +410,9 @@ def watch_tools(owners: list[Any], sandbox: Sandbox) -> list[ToolInfo]:
             return
         for name in _LISTS_OF_TOOLS:
             visit_tools(getattr(obj, name, None), depth)
+        hidden = getattr(obj, "_agent_ref", None)  # OpenAI Agents SDK: handoff(agent)
+        if callable(hidden):
+            visit(hidden(), depth + 1)
         for name in _MAY_HOLD_TOOLS:
             try:
                 visit(getattr(obj, name, None), depth + 1)

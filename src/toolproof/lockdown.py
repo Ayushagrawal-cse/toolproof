@@ -200,6 +200,17 @@ def nobody_at_the_keyboard() -> Iterator[None]:
         sys.stdin = before
 
 
+@contextmanager
+def quiet() -> Iterator[None]:
+    """Keep what the agent prints out of the results. It also can't fail on a Windows console
+    that doesn't know an emoji."""
+    before, sys.stdout = sys.stdout, io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+    try:
+        yield
+    finally:
+        sys.stdout = before
+
+
 def import_in_time(name: str) -> Any:
     """Import the user's module, but don't wait forever for an agent that starts by itself."""
     try:

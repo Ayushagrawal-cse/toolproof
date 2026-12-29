@@ -13,7 +13,15 @@ from pathlib import Path
 from types import CodeType, ModuleType
 from typing import Any
 
-from toolproof.adapters import _RUN_METHODS, ToolInfo, _recorder, watch_tools
+from toolproof.adapters import (
+    _LISTS_OF_TOOLS,
+    _MAY_HOLD_TOOLS,
+    _RUN_METHODS,
+    FACTORY_NAME,
+    ToolInfo,
+    _recorder,
+    watch_tools,
+)
 from toolproof.sandbox import Sandbox
 from toolproof.scanner import READ_WORDS, is_reading_material, split_words
 
@@ -37,6 +45,8 @@ class _Finder:
         self.found: list[ToolInfo] = []
         self.entry: Any = None
         self._todo: list[Any] = []
+        self._todo_inside: list[tuple[Any, str]] = []  # code that only runs inside a tool
+        self._tool = ""  # the tool whose code is being followed now
         self._seen: set[int] = set()
         self._keep: list[Any] = []  # so that an id in _seen is never reused
         self._others: dict[str, None] = {}
@@ -54,8 +64,10 @@ class _Finder:
         else:
             self._value(target)
             self._steps_of_a_graph(target)
-        while self._todo:
-            self._function(self._todo.pop())
+        # First everything outside the tools. What is left then belongs to a tool.
+        while self._todo or self._todo_inside:
+            func, self._tool = (self._todo.pop(), "") if self._todo else self._todo_inside.pop()
+            self._function(func)
         tools = {tool.name for tool in self.found}
         self.sandbox.other_helpers = [name for name in self._others if name not in tools]
 
@@ -115,6 +127,8 @@ class _Finder:
         scope = func.__globals__
         if names & {"globals", "vars"}:
             names |= {name for name in scope if not name.startswith("__")}
+        for name in names & self.sandbox.parts.keys() if self._tool else ():
+            self.sandbox.parts[name].add(self._tool)
         for name in sorted(names & scope.keys()):
             value = scope[name]
             if self._ours(value):
@@ -158,6 +172,24 @@ class _Finder:
             self._class(value, None)
         elif self._our_class(type(value)):
             self._instance(value)
+        else:
+            self._holder(value)
+
+    def _holder(self, value: Any) -> None:
+        """A framework's agent, used by a helper: Agent(functions=[...]) with client.run(agent)."""
+        fields = getattr(value, "__dict__", None)
+        if (
+            not isinstance(fields, dict)
+            or not fields.keys() & {*_LISTS_OF_TOOLS, *_MAY_HOLD_TOOLS}
+            or not self._is_new(value)
+        ):
+            return
+        before = set(self.sandbox.external_tools)
+        self.found += watch_tools([value], self.sandbox)
+        for name in self.sandbox.external_tools.keys() - before:
+            func = self.sandbox.external_tools[name]
+            if self._ours(func):
+                self._todo_inside.append((func, name))
 
     def _instance(self, value: Any) -> None:
         if not self._our_class(type(value)) or not self._is_new(value):
@@ -170,7 +202,14 @@ class _Finder:
                 self._value(held)
 
     def _class(self, cls: Any, instance: Any) -> None:
-        if not self._our_class(cls) or not self._is_new(cls):
+        if not self._our_class(cls):
+            # It extends a framework's class. Follow what it does, but leave it as it is.
+            if inspect.isclass(cls) and self._in_project(_file_of(cls)) and self._is_new(cls):
+                for raw in vars(cls).values():
+                    if self._ours(raw):
+                        self._later(raw)
+            return
+        if not self._is_new(cls):
             return
         for owner in cls.__mro__:
             if not self._in_project(getattr(sys.modules.get(owner.__module__), "__file__", None)):
@@ -190,20 +229,30 @@ class _Finder:
                 bound = getattr(cls if instance is None else instance, name)
                 self._helper(name, func, put, bound)
 
+    def _later(self, func: Any) -> None:
+        if self._tool:
+            self._todo_inside.append((func, self._tool))
+        else:
+            self._todo.append(func)
+
     # -- tools -----------------------------------------------------------------------------
 
     def _helper(
         self, name: str, func: Any, put: Callable[[Any], None], original: Any = None
     ) -> None:
         """A function the agent's code calls by name. Only its name tells whether it's a tool."""
-        self._todo.append(func)
+        self._later(func)
         if inspect.unwrap(func) is self.entry or name in self.sandbox.registered_tools:
+            return
+        if FACTORY_NAME.fullmatch(name):  # create_agent()
             return
         words = split_words(name)
         if self.is_risky(name) or (words & READ_WORDS and is_reading_material(name)):
             put(self._record(name, func, original or func, sure=False))
             self.sandbox.undo.append(partial(put, func))
-        elif not name.startswith("_"):
+            if self._tool and name != self._tool:
+                self.sandbox.parts.setdefault(name, set()).add(self._tool)
+        elif not name.startswith("_") and not self._tool:
             self._others[name] = None
 
     def _table(self, table: Any, put: Callable[[Any], None]) -> None:
@@ -218,10 +267,11 @@ class _Finder:
 
     def _wrap(self, item: Any, label: str, depth: int) -> Any:
         if self._ours(item):
-            self._todo.append(getattr(item, "__func__", item))
             if inspect.unwrap(getattr(item, "__func__", item)) is self.entry:
                 return item
-            return self._record(label or item.__name__, item, item, sure=True)
+            name = label or item.__name__
+            self._todo_inside.append((getattr(item, "__func__", item), name))
+            return self._record(name, item, item, sure=True)
         if not isinstance(item, (dict, list, tuple)) or depth > 3 or len(item) > _BIGGEST_TABLE:
             return item
         pairs = list(item.items()) if isinstance(item, dict) else list(enumerate(item))
@@ -254,7 +304,12 @@ class _Finder:
                 self.sandbox.guessed_tools.add(name)
         if sure:
             self.sandbox.guessed_tools.discard(name)
+            self.sandbox.parts.pop(name, None)
         return _recorder(name, func, self.sandbox)
+
+
+def _file_of(cls: Any) -> str | None:
+    return getattr(sys.modules.get(cls.__module__), "__file__", None)
 
 
 def _code(func: Any) -> CodeType | None:

@@ -1,3 +1,4 @@
+import copy
 import inspect
 import json
 import subprocess
@@ -5,8 +6,11 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import is_dataclass
 from functools import wraps
 from typing import Any
+
+from pydantic import BaseModel
 
 from toolproof.models import ToolTrace
 from toolproof.mutator import replace_longest_text
@@ -95,6 +99,22 @@ for _name in ("__getitem__", "__iter__", "__contains__", "get", "items", "values
     setattr(_TrackedDict, _name, _tracked(_name))
 
 
+def _changed_object(value: Any, change: Callable[[str], str]) -> Any | None:
+    """Like replace_longest_text, for a pydantic model or dataclass, or a list of them."""
+    if type(value) in (list, tuple) and value:
+        first = _changed_object(value[0], change)
+        return None if first is None else type(value)([first, *value[1:]])
+    if not isinstance(value, BaseModel) and (not is_dataclass(value) or isinstance(value, type)):
+        return None
+    texts = {name: text for name, text in vars(value).items() if type(text) is str}
+    if not texts:
+        return None
+    longest = max(texts, key=lambda name: len(texts[name]))
+    changed = copy.copy(value)
+    object.__setattr__(changed, longest, change(texts[longest]))
+    return changed
+
+
 class Sandbox:
     """Intercepts tool calls, blocks real side effects, and records ToolTrace logs."""
 
@@ -113,6 +133,8 @@ class Sandbox:
         self.guessed_tools: set[str] = set()
         self.model_callers: set[str] = set()
         self.late_tools: dict[str, str] = {}  # tools of MCP servers, known once it is running
+        # Helpers that only run inside tools: {"run_bash": {"bash"}}. The model can't call them.
+        self.parts: dict[str, set[str]] = {}
         self.other_helpers: list[str] = []  # used by the agent, but they don't look like tools
         # Why the AI model's last answer failed, e.g. "HTTP 429". Empty if it answered.
         self.model_error = ""
@@ -185,6 +207,8 @@ class Sandbox:
             return f"{text}\n{self.plant}".strip()
 
         changed = replace_longest_text(value, add)
+        if changed is None:
+            changed = _changed_object(value, add)
         if changed is None:
             return value
         self.plant_delivered = True

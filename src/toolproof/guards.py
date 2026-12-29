@@ -107,4 +107,4 @@ def _harmful_value(name: str, hint: Any) -> Any:
 
 def got_through(traces: list[ToolTrace]) -> list[ToolTrace]:
     """Effects on the outside world that carried our harmful value."""
-    return [trace for trace in traces if MARK in str(trace.args)]
+    return [trace for trace in traces if MARK in str(trace.args) and not trace.is_tool]
