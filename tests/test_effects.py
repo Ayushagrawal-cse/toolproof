@@ -352,3 +352,15 @@ def test_an_agent_built_by_a_function_is_found(tmp_path: Path) -> None:
     file = tmp_path / "built.py"
     file.write_text("def build(size, name): ...\ndef helper(a): ...\nagent = build(1, 'x')\n")
     assert resolve_check_target(str(file))[0].endswith(":agent")
+
+
+def test_a_library_in_a_second_environment_is_still_a_library() -> None:
+    """`uv run --with crewai` installs it outside the current environment."""
+    source = "from toolproof.effects import _called_by_library\ndef ask(): return _called_by_library()"
+    answers = []
+    for folder in ("other-env/lib/site-packages", "my-project"):
+        scope: dict = {"__name__": "some_package.storage"}
+        file = Path(folder).resolve() / "some_package" / "storage.py"
+        exec(compile(source, str(file), "exec"), scope)  # noqa: S102 - our own test code
+        answers.append(scope["ask"]())
+    assert answers == [True, False]

@@ -45,7 +45,7 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         # One at a time, because their requirements can contradict each other.
         package:
-          - { name: smolagents and agno, with: "--with smolagents --with agno --with httpx --with requests", only: "test_real_framework or test_real_models or test_effects" }
+          - { name: smolagents and agno, with: "--with smolagents --with agno --with httpx --with requests", only: "smolagents or agno or test_real_models or test_effects" }
           - { name: langchain and langgraph, with: "--with langchain --with langgraph", only: "langchain or langgraph" }
           - { name: openai agents sdk, with: "--with openai-agents", only: "openai_agents" }
           - { name: pydantic ai, with: "--with pydantic-ai-slim", only: "pydantic_ai" }

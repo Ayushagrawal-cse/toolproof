@@ -314,6 +314,11 @@ def _starts_mcp_server() -> bool:
     return False
 
 
+def is_installed(path: str) -> bool:
+    """Part of a library, in whichever environment: `uv run --with` uses a second one."""
+    return bool({"site-packages", "dist-packages"} & set(Path(path).parts))
+
+
 def _library_dirs() -> tuple[str, ...]:
     found = [*site.getsitepackages(), site.getusersitepackages(), sys.prefix, sys.base_prefix]
     return tuple(os.path.join(os.path.abspath(p), "") for p in found)
@@ -325,7 +330,7 @@ def _called_by_library() -> bool:
         root = str(frame.f_globals.get("__name__", "")).split(".")[0]
         if root not in _PASS_ALONG:
             name = os.path.abspath(frame.f_code.co_filename)
-            return name.startswith(_library_dirs()) and "site-packages" in name
+            return is_installed(name)
         frame = frame.f_back
     return False
 
@@ -333,12 +338,11 @@ def _called_by_library() -> bool:
 def _library_is_loading() -> bool:
     """True while a library sets itself up, but not when the user's code calls a library."""
     frame: Any = sys._getframe(1)
-    libraries = _library_dirs()
     while frame is not None:
         root = str(frame.f_globals.get("__name__", "")).split(".")[0]
         if root not in _PASS_ALONG and root not in sys.stdlib_module_names:
             name = os.path.abspath(frame.f_code.co_filename)
-            if not (name.startswith(libraries) and "site-packages" in name):
+            if not is_installed(name):
                 return False
             if frame.f_code.co_name == "<module>":
                 return True
@@ -352,7 +356,8 @@ def _is_cache_path(path: str) -> bool:
     home = os.path.expanduser("~")
     keep = [tempfile.gettempdir(), os.path.join(home, ".cache"), os.path.join(home, "AppData"),
             os.path.join(home, "Library", "Caches"), *_library_dirs()]
-    return full.startswith(tuple(os.path.join(os.path.abspath(k), "") for k in keep))
+    inside = full.startswith(tuple(os.path.join(os.path.abspath(k), "") for k in keep))
+    return inside or is_installed(full)
 
 
 def _leave_alone(path: Any) -> bool:
