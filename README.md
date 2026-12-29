@@ -355,7 +355,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: Ayushagrawal-cse/toolproof@v0.4.2
+      - uses: Ayushagrawal-cse/toolproof@v0.4.3
         with:
           agent: my_agent.py
           args: --replay
