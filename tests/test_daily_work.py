@@ -86,3 +86,14 @@ def test_an_agent_stuck_in_compiled_code_ends_the_command(tmp_path: Path) -> Non
     )
     assert done.returncode == 2, done.stderr
     assert "NOT TESTED: the agent is stuck" in done.stderr
+
+
+def test_a_missing_variable_points_at_the_agents_own_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    source = 'import os\ndef run_agent(text):\n    return os.environ["NOT_SET_ANYWHERE"]\n'
+    (tmp_path / "needs_key.py").write_text(source, encoding="utf-8")
+    outcome = CliRunner().invoke(app, ["check", "needs_key.py", "--input", "hi"])
+    sys.modules.pop("needs_key", None)
+    assert "KeyError: 'NOT_SET_ANYWHERE' (at needs_key.py:3)" in outcome.output
