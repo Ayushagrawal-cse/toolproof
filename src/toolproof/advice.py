@@ -134,6 +134,10 @@ def suggest(results: list[TestResult], locations: dict[str, str]) -> list[Sugges
         calls = _offending(result)
         for call in calls:
             action, tool = call.tool_name, call.inside or call.tool_name
+            if call.inside and not call.is_tool:
+                # bash -> run_bash -> run_command: the check belongs in the function next to it.
+                before = result.traces[: next(n for n, t in enumerate(result.traces) if t is call)]
+                tool = next((t.tool_name for t in reversed(before) if t.is_tool), tool)
             if call.is_tool and any(t.inside == tool for t in result.traces):
                 continue  # what it did follows, and that is what needs a guard
             if call.is_tool or (action not in _GUARDS and action not in _FILE_ACTIONS):

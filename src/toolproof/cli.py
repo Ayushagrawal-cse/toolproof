@@ -638,8 +638,8 @@ def fix_agent(
                       f"{escape(outcome.report.get('error', 'no result'))}")
         raise typer.Exit(code=2)
 
-    for change in outcome.made:
-        console.print(f"  [green]+[/green] {escape(change.suggestion.title)}")
+    for title in dict.fromkeys(change.suggestion.title for change in outcome.made):
+        console.print(f"  [green]+[/green] {escape(title)}")
     _print_before_after(before, outcome.report)
     patch = as_patch(outcome.sources, root)
     (root / PATCH_FILE).write_text(patch, encoding="utf-8", newline="")

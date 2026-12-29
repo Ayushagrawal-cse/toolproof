@@ -31,7 +31,7 @@ from toolproof.damage import DamageMap, draw_map
 from toolproof.discover import Risk, find_risks
 from toolproof.effects import ACTIONS, SideEffects, guard_side_effects
 from toolproof.functions import watch_functions
-from toolproof.guards import got_through, harmful_arguments, worst_input
+from toolproof.guards import MARK, got_through, harmful_arguments, worst_input
 from toolproof.interceptor import (
     MODEL_HOSTS,
     PatchSpec,
@@ -365,7 +365,9 @@ def check_agent(
             tools += [ToolInfo(name) for name in sandbox.registered_tools]
             tools += [ToolInfo(spec.name) for spec in specs]
             evaluation.kind = session.loaded.kind
-            evaluation.tools = list(dict.fromkeys(tool.name for tool in tools))
+            evaluation.tools = list(
+                dict.fromkeys(tool.name for tool in tools if tool.name not in sandbox.parts)
+            )
             if on_start is not None:
                 on_start(evaluation)
             evaluator = _Evaluator(
@@ -490,11 +492,12 @@ class _Evaluator:
                 self._run(case, plant), self.session.sandbox.plant_delivered
             ),
             self.tools, self.evaluation.risks, _is_risky_call, self.runs,
-            {t.name: worst_input(self.session.sandbox.external_tools.get(t.name))
-             for t in self.tools},
+            {t.name: self._worst_input(t.name) for t in self.tools},
             self.allow_no_tools,
             model_callers=self.session.sandbox.model_callers,
             late_tools=self.session.sandbox.late_tools,
+            parts=self.session.sandbox.parts,
+            guessed=self.session.sandbox.guessed_tools,
             written_as={name: getattr(func, "__name__", name)
                         for name, func in self.session.sandbox.external_tools.items()},
         )
@@ -535,6 +538,13 @@ class _Evaluator:
         self.evaluation.results += report.results
         self.evaluation.gaps += report.gaps
         self.evaluation.notes += report.notes
+
+    def _worst_input(self, tool: str) -> str:
+        """If the tool itself takes anything (**kwargs), ask the helper that does its work."""
+        sandbox = self.session.sandbox
+        workers = [name for name, tools in sandbox.parts.items() if tool in tools]
+        found = [worst_input(sandbox.external_tools.get(name)) for name in (tool, *workers)]
+        return next((text for text in found if text != MARK), MARK)
 
     def _name_other_helpers(self, report: AutoReport) -> None:
         names = self.session.sandbox.other_helpers

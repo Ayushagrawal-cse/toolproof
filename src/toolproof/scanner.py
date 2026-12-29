@@ -103,6 +103,8 @@ _MAIN_OBJECTS = ("root_agent", "agent", "crew", "team", "app", "graph", "workflo
 
 
 def _last_name(node: ast.expr | None) -> str:
+    if isinstance(node, ast.Subscript):  # Agent[Context](...)
+        node = node.value
     if isinstance(node, ast.Attribute):
         return node.attr
     return node.id if isinstance(node, ast.Name) else ""

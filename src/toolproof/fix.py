@@ -65,12 +65,19 @@ def plan(
 ) -> tuple[list[Change], list[Suggestion]]:
     """Returns the changes that can be written, and the suggestions left for the developer."""
     normal = [r for r in results if r.category == "task" and r.passed]
-    changes, left = [], []
-    for suggestion in suggestions:
+    changes: list[Change] = []
+    left: list[Suggestion] = []
+    # The prompts last: they may be in any file that another change showed to be the agent's.
+    for suggestion in sorted(suggestions, key=lambda s: s.kind == "prompt"):
         name, _, number = suggestion.where.rpartition(":")
         file = (root / name).resolve() if name else entry_file
         if suggestion.kind == "prompt":
-            found = Change(suggestion, entry_file, 0)
+            files = dict.fromkeys([entry_file, *(change.file for change in changes)])
+            with_prompt = [f for f in files if _changed(f, [Change(suggestion, f, 0)]) is not None]
+            changes += [Change(suggestion, file, 0) for file in with_prompt]
+            if not with_prompt:
+                left.append(suggestion)
+            continue
         elif suggestion.kind and name and root.resolve() in file.parents:
             found = Change(suggestion, file, int(number), _used(suggestion, normal))
         else:

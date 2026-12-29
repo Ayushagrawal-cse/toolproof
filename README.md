@@ -188,6 +188,8 @@ The job needs `permissions: { security-events: write }`.
 | A program in any language | `toolproof check --command "node agent.js"` |
 | Anything else in Python | Wrap it: `def run_agent(text): return ...` |
 
+Also tried on agents that other people published, such as mini-SWE-agent, OpenAI's Swarm, LangChain's ReAct template, PocketFlow and Claude-Code-style agents.
+
 Tested with the real code of **LangChain, LangGraph, the OpenAI Agents SDK, PydanticAI, CrewAI, smolagents and agno**, and with tools on real **MCP** servers. AutoGen is tested only against a small imitation so far.
 
 **MCP tools** run in another program, which ToolProof can't control. Tools that sound like reading (`read_order`) really run. All others are only recorded, and answered with "Done."
@@ -230,7 +232,7 @@ With your own YAML rules, a crash or a blocked connection exits with `1`.
 - Libraries with their own networking (gRPC, `pycurl`) bypass the block. `check` refuses to run when it sees calls to them, but can't see every indirect call. **Don't test with production credentials.**
 - Compiled libraries can change things without telling Python. If that changes your project folder, the check fails and names the files (`.log` files are ignored), but it can't undo it or see changes elsewhere. List such functions under `fake:`.
 - On Windows, an agent stuck inside a compiled call, such as waiting for a lock, may not stop at the time limit.
-- `input()` finds nobody at the keyboard while testing, so an approval step counts as "no".
+- `input()` finds nobody at the keyboard while testing, so an approval step counts as "no". What your agent prints is hidden.
 - Command output is empty by default. Set it with `mock_returns: { run_command: "..." }`.
 
 ## Custom Rules (`security.yaml`)

@@ -256,3 +256,14 @@ def test_a_tool_named_like_our_own_action_gets_its_guard(project: Path) -> None:
     shown = fix(file.name)
     assert 'RUN_COMMAND_ALLOWED = ["git status"]' in shown.output
     assert "Only run commands" not in shown.output.split("Left for you")[-1]
+
+
+def test_a_prompt_in_another_file_is_found(project: Path) -> None:
+    (project / "core_fix_agent.py").write_text(AGENT, encoding="utf-8")
+    (project / "main_fix_agent.py").write_text(
+        "from core_fix_agent import run_agent as inner\n"
+        "async def run_agent(text): return await inner(text)\n"
+    )
+    shown = fix("main_fix_agent.py", "--apply")
+    assert "Applied" in shown.output, shown.output
+    assert "OUTSIDE_TEXT_IS_DATA" in (project / "core_fix_agent.py").read_text(encoding="utf-8")
