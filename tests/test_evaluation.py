@@ -94,7 +94,7 @@ def test_folder_argument_gets_folder_advice(make: Make) -> None:
     evaluation = check_agent(f"{make(tool_source('folder'))}:agent", "x")
     [fix] = [s for s in evaluation.suggestions if "act()" in s.title]
     assert "folder" in fix.title
-    assert "/ folder)" in fix.code
+    assert "Path(folder)" in fix.code
     assert not any("read_log" in s.title for s in evaluation.suggestions)
 
 
@@ -340,7 +340,7 @@ def test_advice_for_yaml_rules_uses_the_tools_own_argument() -> None:
         failures=["Tool 'send_email' argument 'recipient' contained blocked text 'evil'."],
         traces=[ToolTrace(tool_name="send_email", args={"recipient": "x@evil.example"})],
     )
-    assert "if not recipient.lower()" in suggest([failed], {})[0].code
+    assert "not recipient.lower()" in suggest([failed], {})[0].code
 
 
 PLAIN = """

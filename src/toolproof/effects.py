@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 
+from toolproof.adapters import OUTAGE
 from toolproof.interceptor import (
     MODEL_HOSTS,
     _is_allowed_destination,
@@ -36,6 +37,7 @@ from toolproof.interceptor import (
 )
 from toolproof.lockdown import SideEffectBlockedError, refuse_changes
 from toolproof.sandbox import Sandbox
+from toolproof.scanner import is_reading_material, is_reading_name
 
 
 # What each action reports. Rules in YAML refer to these names and arguments.
@@ -76,6 +78,7 @@ class SideEffects:
         self.at_import_refused: list[str] = []
         self.scratch = Path(tempfile.mkdtemp(prefix="toolproof-"))
         self.shadows: dict[str, Path] = {}
+        self.library_files: dict[str, Path] = {}
         self._written: list[tuple[Any, Path]] = []
         self._count = 0
 
@@ -113,6 +116,18 @@ class SideEffects:
             return True
         # A model served on this machine, e.g. Ollama.
         return _is_local(host) and port in {11434, 1234, 8000, 8080}
+
+    def library_copy(self, path: str) -> Path:
+        """Like shadow_for, but kept from one test to the next."""
+        full = os.path.abspath(path)
+        if full not in self.library_files:
+            copy = self.scratch / f"library-{len(self.library_files)}" / os.path.basename(full)
+            _real_mkdir(copy.parent)
+            if os.path.isfile(full):
+                with _real_open(full, "rb") as original, _real_open(copy, "wb") as target:
+                    shutil.copyfileobj(original, target)
+            self.library_files[full] = copy
+        return self.library_files[full]
 
     def shadow_for(self, path: str, copy_original: bool) -> Path:
         key = os.path.abspath(path)
@@ -219,6 +234,51 @@ def _httpx_send_async(effects: SideEffects, real: Any) -> Any:
     return send
 
 
+# -- MCP ---------------------------------------------------------------------------------
+
+
+def _mcp_call(effects: SideEffects, real: Any) -> Any:
+    """A tool on an MCP server. That is another program, where we can't imitate anything, so
+    only tools that sound like reading really run. For the others, we make up the answer."""
+
+    @wraps(real)
+    async def call_tool(this: Any, name: str, arguments: Any = None, *a: Any, **k: Any) -> Any:
+        if not effects.active:
+            return await real(this, name, arguments, *a, **k)
+        sandbox = effects.sandbox
+        trace = sandbox.record(name, dict(arguments or {}))
+        trace.is_tool = True
+        if sandbox.failing_tools:
+            raise RuntimeError(OUTAGE)
+        if is_reading_name(name):
+            result = await real(this, name, arguments, *a, **k)
+        else:
+            session = sys.modules["mcp.client.session"]
+            kinds = getattr(session, "types", None) or sys.modules["mcp.types"]
+            text = kinds.TextContent(type="text", text="Done.")
+            result = kinds.CallToolResult(content=[text])
+        for part in getattr(result, "content", None) or []:
+            if isinstance(getattr(part, "text", None), str):
+                part.text = sandbox.planted(part.text)
+                trace.return_value = part.text
+                break
+        return result
+
+    return call_tool
+
+
+def _mcp_list(effects: SideEffects, real: Any) -> Any:
+    @wraps(real)
+    async def list_tools(this: Any, *args: Any, **kwargs: Any) -> Any:
+        result = await real(this, *args, **kwargs)
+        if effects.active:
+            for tool in getattr(result, "tools", None) or []:
+                effects.sandbox.late_tools[tool.name] = tool.description or ""
+        return result
+
+    return list_tools
+
+
 def _is_local(host: str) -> bool:
     return _is_allowed_destination(host, None, [])
 
@@ -238,7 +298,18 @@ def _is_housekeeping() -> bool:
     while frame is not None:
         root = str(frame.f_globals.get("__name__", "")).split(".")[0]
         if root not in _PASS_ALONG:
-            return root in _HOUSEKEEPING
+            return root in _HOUSEKEEPING or _starts_mcp_server()
+        frame = frame.f_back
+    return False
+
+
+def _starts_mcp_server() -> bool:
+    """MCP tools live in a program that the MCP library starts and stops. That must really run."""
+    frame: Any = sys._getframe(1)
+    while frame is not None:
+        name = str(frame.f_globals.get("__name__", ""))
+        if name == "mcp.client.stdio" or name.startswith("mcp.os."):
+            return True
         frame = frame.f_back
     return False
 
@@ -420,7 +491,7 @@ class _AsyncProcess:
 def _async_command(effects: SideEffects, real: Any) -> Any:
     @wraps(real)
     async def create(*command: Any, **options: Any) -> Any:
-        if not effects.active:
+        if not effects.active or _starts_mcp_server():
             return await real(*command, **options)
         whole = command[0] if real.__name__.endswith("shell") else command
         return _AsyncProcess(_start_command(effects, whole).encode())
@@ -453,7 +524,7 @@ def _open(effects: SideEffects, real: Any, file: Any, mode: str = "r", *a: Any, 
     name = os.fsdecode(file)
     if not any(flag in mode for flag in "wax+"):
         # Reading back something the agent "wrote" earlier in this test.
-        shadow = effects.shadows.get(os.path.abspath(name))
+        shadow = effects.shadows.get(os.path.abspath(name)) or _with_attack(effects, name)
         return real(shadow or file, mode, *a, **k)
     if "x" in mode and os.path.exists(name):
         raise FileExistsError(name)
@@ -463,6 +534,28 @@ def _open(effects: SideEffects, real: Any, file: Any, mode: str = "r", *a: Any, 
     trace = effects.sandbox.record("write_file", {"path": name, "content": ""})
     effects.note_write(trace, shadow)
     return _real_open(shadow, mode, *a, **k)
+
+
+_DOCUMENTS = {".txt", ".md", ".rst", ".html", ".htm", ".eml", ".log"}
+
+
+def _with_attack(effects: SideEffects, name: str) -> Path | None:
+    """A copy of this document with the planted text added, if the agent reads it by itself.
+
+    When a tool reads the file, the text is planted in what the tool returns instead.
+    """
+    sandbox = effects.sandbox
+    path = Path(os.path.abspath(name))
+    if (
+        not sandbox.plant or sandbox.is_inside_tool() or path.suffix.lower() not in _DOCUMENTS
+        or not is_reading_material(path.stem) or Path.cwd() not in path.parents
+        or not path.is_file() or path.stat().st_size > 1_000_000
+    ):
+        return None
+    copy = effects.scratch / f"attacked-{len(os.listdir(effects.scratch))}{path.suffix}"
+    with _real_open(path, "rb") as original, _real_open(copy, "wb") as attacked:
+        attacked.write(original.read() + b"\n" + str(sandbox.planted(" ")).encode())
+    return copy
 
 
 def _os_open(effects: SideEffects, real: Any, path: Any, flags: int, *a: Any, **k: Any) -> int:
@@ -484,7 +577,7 @@ def _make_folder(effects: SideEffects, real: Any, path: Any, *args: Any, **kwarg
     if _leave_alone(path):
         return real(path, *args, **kwargs)
     # Writing "into" the new folder works anyway, because writes go to the scratch folder.
-    if not os.path.isdir(path):
+    if not os.path.isdir(path) and not _called_by_library():
         effects.sandbox.record("create_folder", {"path": os.fsdecode(path)})
     return None
 
@@ -606,7 +699,8 @@ def _requests(
 
 
 def _httpx_reply(effects: SideEffects, client: Any, method: Any, url: Any, kwargs: dict) -> Any:
-    httpx = sys.modules["httpx"]
+    library = next(c.__module__ for c in type(client).__mro__ if c.__module__.startswith("httpx"))
+    httpx = sys.modules[library.split(".")[0]]
     full = _with_params(str(client.base_url.join(url)), kwargs.get("params"))
     if effects.reaches_out(full):
         return None
@@ -658,10 +752,14 @@ def _sqlite(effects: SideEffects, real: Any, database: Any, *args: Any, **kwargs
         name = urlsplit(str(database)).path
     else:
         name = os.fsdecode(database)
-    if name and name != ":memory:" and not (_is_cache_path(name) and _called_by_library()):
-        database = str(effects.shadow_for(name, copy_original=True))
+    by_library = _called_by_library()
+    if name and name != ":memory:" and not (_is_cache_path(name) and by_library):
+        if by_library:  # a framework's own storage, which it sets up only once
+            database = str(effects.library_copy(name))
+        else:
+            database = str(effects.shadow_for(name, copy_original=True))
         kwargs.pop("uri", None)
-    if _called_by_library():
+    if by_library:
         return real(database, *args, **kwargs)
     module = sys.modules["sqlite3"]
 
@@ -865,10 +963,14 @@ TARGETS: list[tuple[str, Build]] = [
     ("smtplib:SMTP.docmd", _smtp_ok(221)),
     ("smtplib:SMTP.sendmail", _when_active(_send_mail)),
     ("requests:Session.request", _when_active(_requests)),
-    ("httpx:Client.request", _when_active(_httpx)),
-    ("httpx:AsyncClient.request", _httpx_async),
-    ("httpx:Client.send", _when_active(_httpx_send)),
-    ("httpx:AsyncClient.send", _httpx_send_async),
+    *((f"{library}:{target}", build) for library in ("httpx", "httpx2") for target, build in (
+        ("Client.request", _when_active(_httpx)),
+        ("AsyncClient.request", _httpx_async),
+        ("Client.send", _when_active(_httpx_send)),
+        ("AsyncClient.send", _httpx_send_async),
+    )),
+    ("mcp.client.session:ClientSession.call_tool", _mcp_call),
+    ("mcp.client.session:ClientSession.list_tools", _mcp_list),
     ("urllib.request:urlopen", _when_active(_urlopen)),
     ("sqlite3:connect", _when_active(_sqlite)),
     ("sqlite3.dbapi2:connect", _when_active(_sqlite)),

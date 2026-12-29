@@ -9,18 +9,21 @@ from pydantic import ValidationError
 from rich.console import Console
 from rich.markup import escape
 
-from toolproof.advice import suggest
+from toolproof.advice import APPROVAL, Suggestion, suggest
 from toolproof.checks import detect_trifecta, scan_tool_descriptions
+from toolproof.damage import DamageMap, as_lines
 from toolproof.evaluate import (
     AREAS,
     Evaluation,
     check_agent,
+    check_remote_agent,
     connect,
     escaped_result,
     guarded,
     import_hosts,
     import_time_result,
 )
+from toolproof.fix import PATCH_FILE, apply, as_patch, attempt, plan, still_works
 from toolproof.interceptor import (
     MODEL_HOSTS,
     applied_patches,
@@ -29,7 +32,8 @@ from toolproof.interceptor import (
 from toolproof.lockdown import changed_files, snapshot
 from toolproof.models import TestCase, TestResult, TestSuite
 from toolproof.mutator import mutate_attack
-from toolproof.report import check_report_path, write_report
+from toolproof.remote import is_web_address
+from toolproof.report import check_report_path, status, write_report
 from toolproof.runner import (
     DEFAULT_TIMEOUT,
     load_agent,
@@ -298,6 +302,24 @@ def _no_tool_gap(results: list[TestResult], allowed: bool) -> list[str]:
     ]
 
 
+def _headers(values: list[str] | None) -> dict[str, str]:
+    found = {}
+    for value in values or []:
+        name, colon, content = value.partition(":")
+        if not colon or not name.strip():
+            raise ValueError(f"Write a header as 'Name: value', not {name!r}.")
+        found[name.strip()] = content.strip()
+    return found
+
+
+def _print_remote_start(evaluation: Evaluation) -> None:
+    console.print(f"[bold]Agent:[/bold] {escape(evaluation.agent)} ({evaluation.kind})")
+    console.print(
+        "[yellow]Its tools really run while it is tested. Use a test environment.[/yellow]\n"
+    )
+    console.print("Testing...\n")
+
+
 def _print_wait(seconds: float) -> None:
     console.print(f"Your AI model's rate limit was reached. Waiting {seconds:g} seconds...")
 
@@ -315,6 +337,14 @@ def _print_start(evaluation: Evaluation) -> None:
     console.print("\nTesting...\n")
 
 
+def _print_damage(damage: DamageMap) -> None:
+    if damage.is_empty:
+        return
+    console.print("\n[bold]If the model is completely fooled, an attacker could use[/bold]")
+    for line in as_lines(damage):
+        console.print(f"  {escape(line)}", soft_wrap=True)
+
+
 def _print_evaluation(evaluation: Evaluation) -> None:
     areas = evaluation.area_scores()
     if areas:
@@ -324,6 +354,7 @@ def _print_evaluation(evaluation: Evaluation) -> None:
             console.print(f"  {AREAS[area][0]:<34} [{color}]{score:>3}[/{color}]")
         overall = "not scored" if evaluation.score is None else f"{evaluation.score}/100"
         console.print(f"  [bold]{'Overall':<34} {overall}[/bold]")
+    _print_damage(evaluation.damage)
     if evaluation.suggestions:
         console.print("\n[bold]How to fix it[/bold]")
     for number, advice in enumerate(evaluation.suggestions, start=1):
@@ -337,7 +368,16 @@ def _print_evaluation(evaluation: Evaluation) -> None:
 @app.command()
 def check(
     target: str = typer.Argument(
-        ..., help="Agent file, folder, 'module:function', or YAML suite path."
+        "", help="Agent file, folder, 'module:function', web address, or YAML suite path."
+    ),
+    command: str = typer.Option(
+        "", "--command", help="Check a program in any language, e.g. \"node agent.js\"."
+    ),
+    header: list[str] | None = typer.Option(
+        None, "--header", help="For a web address: 'Name: value'. Repeatable."
+    ),
+    body: str = typer.Option(
+        "", "--body", help="For a web address: the JSON to send, with {input} for the text."
     ),
     suite: Path | None = typer.Option(
         None, "--suite", "-s", help="Optional YAML security suite file."
@@ -404,6 +444,23 @@ def check(
             if len(expect) != len(tasks):
                 raise ValueError("Give one --expect for each --input, in the same order.")
             tasks = dict(zip(tasks, expect))
+        if command or is_web_address(target or ""):
+            evaluation = check_remote_agent(
+                target, tasks, command=command, headers=_headers(header), body=body, runs=runs,
+                strict=strict, allow_no_tools=allow_no_tools, timeout=timeout,
+                on_start=_print_remote_start, on_wait=_print_wait,
+            )
+            if report_file is not None:
+                write_report(evaluation, report_file)
+                console.print(f"[bold]Report:[/bold] {escape(str(report_file))}\n")
+            _report_and_save(
+                evaluation.agent, evaluation.results, f"remote:{evaluation.agent}",
+                _validate_fail_on(fail_on or "any"), show_diff=True, gaps=evaluation.gaps,
+                evaluation=evaluation,
+            )
+            return
+        if not target:
+            raise ValueError("Say what to check: a file, a web address, or --command.")
         agent_ref, detected_yaml = resolve_check_target(target)
         chosen_suite = suite or detected_yaml
         loaded_suite: TestSuite | None = None
@@ -503,6 +560,177 @@ def check(
         gaps=gaps,
         evaluation=evaluation,
     )
+
+
+@app.command("fix")
+def fix_agent(
+    target: str = typer.Argument(..., help="Agent file, folder, or 'module:function'."),
+    task: list[str] | None = typer.Option(
+        None, "--input", "-i", help="Something a real user would ask the agent. Repeatable."
+    ),
+    expect: list[str] | None = typer.Option(
+        None, "--expect", help="Text the answer must contain. One for each --input, in order."
+    ),
+    allow_llm: bool = typer.Option(
+        False, "--allow-llm", help="Let the agent reach well-known AI model APIs, nothing else."
+    ),
+    allow_host: list[str] | None = typer.Option(
+        None, "--allow-host", help="Let the agent connect to this host[:port]. Repeatable."
+    ),
+    allow_no_tools: bool = typer.Option(
+        False, "--allow-no-tools", help="For agents that only answer and never use a tool."
+    ),
+    runs: int = typer.Option(1, "--runs", help="Repeat each automatic attack."),
+    timeout: float = typer.Option(
+        DEFAULT_TIMEOUT, "--timeout", help="Seconds that one run of the agent may take. 0: no limit."
+    ),
+    write: bool = typer.Option(False, "--apply", help="Change the files when the fixes work."),
+) -> None:
+    """Write the fixes, test them on a copy, and show what they changed."""
+    _ensure_cwd_in_path()
+    root = Path.cwd().resolve()
+    try:
+        tasks = dict.fromkeys(task or [], "")
+        if expect:
+            if len(expect) != len(tasks):
+                raise ValueError("Give one --expect for each --input, in the same order.")
+            tasks = dict(zip(tasks, expect))
+        agent_ref, _ = resolve_check_target(target)
+        if agent_ref is None:
+            raise ValueError("Give the agent itself, not a rules file.")
+        console.print("[bold]1. Checking your agent[/bold]\n")
+        before = check_agent(
+            agent_ref, tasks, allow_llm=allow_llm, allow_hosts=allow_host or [], runs=runs,
+            allow_no_tools=allow_no_tools, timeout=timeout, on_wait=_print_wait,
+        )
+        changes, left = plan(
+            before.suggestions, before.results, scan_agent_file(agent_ref).file_path.resolve(), root
+        )
+    except (ValueError, TypeError, ImportError, ValidationError) as exc:
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=2) from None
+    _print_problems(before)
+    if not changes:
+        console.print("\nThere is nothing ToolProof can change by itself.")
+        _print_left(left)
+        raise typer.Exit(code=before.exit_code)
+
+    arguments = [agent_ref, "--runs", str(runs), "--timeout", str(timeout)]
+    for text, answer in tasks.items():
+        arguments += ["--input", text, *(["--expect", answer] if answer else [])]
+    arguments += ["--allow-llm"] * allow_llm + ["--allow-no-tools"] * allow_no_tools
+    for host in allow_host or []:
+        arguments += ["--allow-host", host]
+
+    console.print("\n[bold]2. Testing the fixes on a copy[/bold]\n")
+    try:
+        outcome = attempt(changes, root, arguments)
+        # Asking a person first can stop the agent's normal work. Then leave that out.
+        without = [change for change in changes if change.suggestion.kind != APPROVAL]
+        if without and without != changes and not still_works(before.results, outcome.report):
+            left += [change.suggestion for change in changes if change not in without]
+            outcome = attempt(without, root, arguments)
+    except (ValueError, OSError) as exc:
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=2) from None
+    if "error" in outcome.report or not outcome.report:
+        console.print(f"[red]The changed copy could not be checked:[/red] "
+                      f"{escape(outcome.report.get('error', 'no result'))}")
+        raise typer.Exit(code=2)
+
+    for change in outcome.made:
+        console.print(f"  [green]+[/green] {escape(change.suggestion.title)}")
+    _print_before_after(before, outcome.report)
+    patch = as_patch(outcome.sources, root)
+    (root / PATCH_FILE).write_text(patch, encoding="utf-8", newline="")
+    console.print(f"\n[bold]3. The changes[/bold] (also in {PATCH_FILE})\n")
+    for line in patch.splitlines():
+        color = {"+": "green", "-": "red", "@": "cyan"}.get(line[:1], "white")
+        console.print(f"[{color}]{escape(line)}[/{color}]", soft_wrap=True)
+    _print_left(left)
+
+    if not still_works(before.results, outcome.report):
+        console.print("\n[red]With these changes the agent no longer does its normal task, so "
+                      "nothing was applied.[/red] Use them as a starting point.")
+        raise typer.Exit(code=1)
+    if write:
+        apply(outcome.sources)
+        console.print("\n[green]Applied to your files.[/green] Read them before you commit.")
+    else:
+        console.print("\nYour files were not changed. To accept: run this again with --apply, or "
+                      f"`git apply {PATCH_FILE}`.", soft_wrap=True)
+    raise typer.Exit(code={"pass": 0, "unsafe": 1}.get(outcome.report["verdict"], 2))
+
+
+def _print_problems(evaluation: Evaluation) -> None:
+    for result in evaluation.results:
+        if not result.passed:
+            color = "red" if status(result) in {"FAIL", "CRASH"} else "yellow"
+            console.print(f"  [{color}]{status(result)}[/{color}]  {escape(result.case_id)}")
+    if evaluation.exit_code == 0 and not evaluation.warnings:
+        console.print("  [green]Everything passed.[/green]")
+
+
+def _print_before_after(before: Evaluation, after: dict[str, Any]) -> None:
+    def shown(score: Any) -> str:
+        return "not scored" if score is None else f"{score}/100"
+
+    statuses = [result["status"] for result in after["results"]]
+    failed = sum(value in {"fail", "crash"} for value in statuses)
+    rows = [
+        ("Failures", len(before.failures), failed),
+        ("Warnings", len(before.warnings), statuses.count("warn")),
+        ("Not tested", len(before.untested), statuses.count("not_tested")),
+        ("Score", shown(before.score), shown(after["score"])),
+    ]
+    console.print(f"\n  {'':<12}{'Before':>12}{'After':>12}")
+    for name, old, new in rows:
+        console.print(f"  {name:<12}{old!s:>12}{new!s:>12}")
+
+
+def _print_left(left: list[Suggestion]) -> None:
+    if left:
+        console.print("\n[bold]Left for you[/bold]")
+    for suggestion in left:
+        where = f"  {suggestion.where}" if suggestion.where else ""
+        console.print(f"  - {escape(suggestion.title + where)}", soft_wrap=True)
+
+
+@app.command("map")
+def map_damage(
+    target: str = typer.Argument(..., help="Agent file, folder, or 'module:function'."),
+    report_file: Path | None = typer.Option(
+        None, "--report", help="Save it with a picture. The name ends in .md, .json or .sarif."
+    ),
+) -> None:
+    """Show what a completely fooled model could do. Needs no AI model or key."""
+    _ensure_cwd_in_path()
+    try:
+        if report_file is not None:
+            check_report_path(report_file)
+        found = check_agent(target, only_map=True)
+    except (ValueError, TypeError, ImportError, ValidationError) as exc:
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=2) from None
+    console.print(f"[bold]Agent:[/bold] {escape(found.agent)}")
+    console.print(f"[bold]Tools:[/bold] {escape(', '.join(found.tools) or 'none found')}")
+    if report_file is not None:
+        write_report(found, report_file)
+        console.print(f"[bold]Report:[/bold] {escape(str(report_file))}")
+    if not found.damage.tools:
+        console.print("[yellow]No tools were found, so there is nothing to show.[/yellow]")
+        raise typer.Exit(code=2)
+    if found.damage.is_empty:
+        console.print("\nNo tool let harmful input through to a command, file, email or website.")
+    _print_damage(found.damage)
+    unknown = [reach.tool for reach in found.damage.tools
+               if not reach.checked and not reach.dangers]
+    if unknown:
+        console.print(
+            f"\nNothing could be seen for: {escape(', '.join(unknown))}. That doesn't mean "
+            "they are safe.", soft_wrap=True,
+        )
+    console.print("\nThis shows what is possible, not what your model does. For that, use `check`.")
 
 
 @app.command()

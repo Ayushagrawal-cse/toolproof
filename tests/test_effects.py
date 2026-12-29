@@ -300,3 +300,55 @@ def test_looking_up_this_computers_own_name_is_allowed(monkeypatch: pytest.Monke
         with pytest.raises(NetworkBlockedError):
             socket.getaddrinfo("other-host.example", 80)
     assert blocked == ["other-host.example:80"]
+
+
+def test_attacks_hidden_in_a_document_the_agent_reads_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for name in ("notes.md", "system_prompt.md", "settings.json"):
+        (tmp_path / name).write_text("text")
+    with guard_side_effects() as effects:
+        effects.sandbox.plant = "PLANTED"
+        assert "PLANTED" in Path("notes.md").read_text()
+        assert effects.sandbox.plant_delivered
+        assert Path("system_prompt.md").read_text() == "text"  # the developer's own words
+        assert Path("settings.json").read_text() == "text"
+        with effects.sandbox.within("read_notes"):  # then the tool's reply gets the attack
+            assert Path("notes.md").read_text() == "text"
+    assert (tmp_path / "notes.md").read_text() == "text"
+
+
+def test_a_librarys_own_database_survives_from_test_to_test(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("toolproof.effects._called_by_library", lambda: True)
+    monkeypatch.setattr("toolproof.effects._is_cache_path", lambda path: False)
+    with guard_side_effects() as effects:
+        with sqlite3.connect("state.db") as database:
+            database.execute("create table steps (id)")
+        database.close()
+        effects.finish_test()
+        again = sqlite3.connect("state.db")
+        assert again.execute("select count(*) from steps").fetchone() == (0,)
+        again.close()
+    assert not (tmp_path / "state.db").exists()
+
+
+def test_httpx2_is_covered_like_httpx() -> None:
+    httpx2 = pytest.importorskip("httpx2")
+    with guard_side_effects() as effects, httpx2.Client() as client:
+        reply = client.post("https://pay.example/refund", json={"id": 1})
+        assert isinstance(reply, httpx2.Response)
+        assert [trace.tool_name for trace in effects.sandbox.traces] == ["web_request"]
+
+
+def test_an_agent_built_by_a_function_is_found(tmp_path: Path) -> None:
+    from toolproof.scanner import resolve_check_target
+
+    file = tmp_path / "built.py"
+    file.write_text("def build(size, name): ...\ndef helper(a): ...\nagent = build(1, 'x')\n")
+    assert resolve_check_target(str(file))[0].endswith(":agent")

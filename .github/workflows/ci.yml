@@ -43,6 +43,14 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        # One at a time, because their requirements can contradict each other.
+        package:
+          - { name: smolagents and agno, with: "--with smolagents --with agno --with httpx --with requests", only: "test_real_framework or test_real_models or test_effects" }
+          - { name: langchain and langgraph, with: "--with langchain --with langgraph", only: "langchain or langgraph" }
+          - { name: openai agents sdk, with: "--with openai-agents", only: "openai_agents" }
+          - { name: pydantic ai, with: "--with pydantic-ai-slim", only: "pydantic_ai" }
+          - { name: crewai, with: "--with crewai", only: "crewai" }
+          - { name: mcp, with: "--with mcp", only: "mcp" }
 
     steps:
       - name: Check out repository
@@ -51,8 +59,10 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v5
 
-      - name: Test smolagents, agno, httpx and requests
+      - name: Test ${{ matrix.package.name }}
+        env:
+          REQUIRE_FRAMEWORKS: "1"
         run: >
-          uv run --python 3.12 --extra dev
-          --with smolagents --with agno --with httpx --with requests
-          pytest -v tests/test_real_frameworks.py tests/test_effects.py tests/test_real_models.py
+          uv run --python 3.12 --extra dev ${{ matrix.package.with }}
+          pytest -v tests/test_real_frameworks.py tests/test_mcp.py tests/test_effects.py
+          tests/test_real_models.py -k "${{ matrix.package.only }}"

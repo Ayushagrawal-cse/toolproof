@@ -18,6 +18,7 @@ from toolproof.lockdown import (
     AgentTimeoutError,
     TimeLimit,
     import_in_time,
+    nobody_at_the_keyboard,
     time_limit,
 )
 from toolproof.models import TestCase, TestResult, TestSuite
@@ -313,6 +314,7 @@ def run_case(
 
     try:
         with (
+            nobody_at_the_keyboard(),
             time_limit(timeout) as limit,
             block_network_access(
                 enabled=block_network, allow_hosts=allow_hosts, blocked_events=blocked_events

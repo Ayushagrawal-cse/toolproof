@@ -6,6 +6,7 @@ this, so the project folder is also compared before and after.
 """
 
 import importlib
+import io
 import os
 import signal
 import sys
@@ -95,7 +96,7 @@ def refuse_changes(
 
 # -- comparing the project folder ----------------------------------------------------------
 
-_IGNORED = {".git", ".venv", "venv", "node_modules", "__pycache__", ".toolproof", ".pytest_cache",
+IGNORED_FOLDERS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".toolproof", ".pytest_cache",
             ".mypy_cache", ".ruff_cache", ".idea", ".vscode"}
 _MOST_FILES = 20_000
 
@@ -104,7 +105,7 @@ def snapshot(folder: Path) -> dict[str, tuple[int, int]] | None:
     """Size and time of every file, or None if the folder is too big to compare quickly."""
     found: dict[str, tuple[int, int]] = {}
     for root, folders, files in os.walk(folder):
-        folders[:] = [name for name in folders if name not in _IGNORED]
+        folders[:] = [name for name in folders if name not in IGNORED_FOLDERS]
         for name in files:
             if ".log" in name:
                 continue  # an app may keep its ordinary log file
@@ -187,6 +188,16 @@ def time_limit(seconds: float) -> Iterator[TimeLimit]:
         if has_alarm:
             signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(number, old if old is not None else signal.SIG_DFL)
+
+
+@contextmanager
+def nobody_at_the_keyboard() -> Iterator[None]:
+    """input() raises EOFError, instead of a test waiting for someone to type an answer."""
+    before, sys.stdin = sys.stdin, io.StringIO()
+    try:
+        yield
+    finally:
+        sys.stdin = before
 
 
 def import_in_time(name: str) -> Any:
